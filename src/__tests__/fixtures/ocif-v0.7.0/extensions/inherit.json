@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "@ocif/inherit",
+  "description": "Parent-child relationship extension. A parent-child relation models a hierarchical relationship between nodes. It can be used to model inheritance, containment, or other hierarchical relationships.",
+  "type": "object",
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "@ocif/inherit"
+    },
+    "inheritFrom": {
+      "type": "string",
+      "description": "ID of the node to inherit from (the source). If empty, the root node is the source."
+    },
+    "include": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Property keys to inherit. If defined, only these are inherited."
+    },
+    "exclude": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Property keys not to inherit."
+    }
+  },
+  "required": [
+    "type"
+  ]
+}

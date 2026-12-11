@@ -12,6 +12,12 @@ function importRecords(ocif: object) {
 	return Array.from(result.value.allRecords())
 }
 
+/** The text/plain content of the resource a node displays. */
+function textOf(file: OcifFile, node: { resource?: string }): string | undefined {
+	const resource = file.resources?.find((r) => r.id === node.resource)
+	return resource?.representations?.find((r) => r.mimeType === 'text/plain')?.content
+}
+
 /** Import an OCIF file, then export the records back to an OCIF file. */
 async function roundTrip(ocif: object): Promise<OcifFile> {
 	const json = await serializeTldrawRecordsToOcif(importRecords(ocif))
@@ -42,7 +48,7 @@ describe('Export (tldraw → OCIF)', () => {
 
 			expect(out.nodes).toHaveLength(1)
 			const node = out.nodes![0]
-			expect(node.id).toBe('shape:rect1')
+			expect(node.id).toBe('rect1')
 			expect(node.position).toEqual([100, 200])
 			expect(node.size).toEqual([300, 150])
 			const rect = node.data!.find((d) => d.type === '@ocif/rect')!
@@ -227,11 +233,11 @@ describe('Export (tldraw → OCIF)', () => {
 				],
 			})
 
-			const arrowNode = out.nodes!.find((n) => n.id === 'shape:arrow1')!
+			const arrowNode = out.nodes!.find((n) => n.id === 'arrow1')!
 			const edges = arrowNode.data!.filter((d) => d.type === '@ocif/edge')
 			expect(edges).toHaveLength(1)
-			expect(edges[0].start).toBe('shape:node1')
-			expect(edges[0].end).toBe('shape:node2')
+			expect(edges[0].start).toBe('node1')
+			expect(edges[0].end).toBe('node2')
 		})
 	})
 
@@ -266,8 +272,8 @@ describe('Export (tldraw → OCIF)', () => {
 			const twice = await roundTrip(once as object)
 
 			for (const out of [once, twice]) {
-				const a = out.nodes!.find((n) => n.id === 'shape:a')!
-				const b = out.nodes!.find((n) => n.id === 'shape:b')!
+				const a = out.nodes!.find((n) => n.id === 'a')!
+				const b = out.nodes!.find((n) => n.id === 'b')!
 				expect(a.position).toEqual([100, 100])
 				expect(b.position).toEqual([200, 100])
 
@@ -324,16 +330,16 @@ describe('Export (tldraw → OCIF)', () => {
 				],
 			})
 
-			const frame = out.nodes!.find((n) => n.id === 'shape:frame1')!
+			const frame = out.nodes!.find((n) => n.id === 'frame1')!
 			expect(frame.data!.find((d) => d.isFrame)?.frameName).toBe('My Frame')
 			expect(frame.position).toEqual([500, 500])
 
-			const child = out.nodes!.find((n) => n.id === 'shape:child1')!
-			expect(child.parent).toBe('shape:frame1')
+			const child = out.nodes!.find((n) => n.id === 'child1')!
+			expect(child.parent).toBe('frame1')
 			expect(child.position).toEqual([10, 10])
 
 			// An empty frame must survive the round trip
-			const emptyFrame = out.nodes!.find((n) => n.id === 'shape:empty-frame')!
+			const emptyFrame = out.nodes!.find((n) => n.id === 'empty-frame')!
 			expect(emptyFrame).toBeDefined()
 			expect(emptyFrame.data!.find((d) => d.isFrame)?.frameName).toBe('Empty')
 		})
@@ -366,10 +372,13 @@ describe('Export (tldraw → OCIF)', () => {
 				],
 			})
 
-			const note = out.nodes![0].data!.find((d) => d.type === '@tldraw/node/note')!
+			const node = out.nodes![0]
+			const note = node.data!.find((d) => d.type === '@tldraw/node/note')!
 			// 32px → size 'l' → 8 * 4 = 32px
 			expect(note.fontSizePx).toBe(32)
-			expect(note.text).toBe('hello')
+			// The text is a standard text resource; other apps see a filled rect.
+			expect(textOf(out, node)).toBe('hello')
+			expect(node.data!.find((d) => d.type === '@ocif/rect')?.fillColor).toBe('#FFDD00')
 		})
 	})
 
@@ -395,7 +404,7 @@ describe('Export (tldraw → OCIF)', () => {
 
 			// Export lists nodes back in the same z-order
 			const out: OcifFile = JSON.parse(await serializeTldrawRecordsToOcif(records))
-			expect(out.nodes!.map((n) => n.id)).toEqual(['shape:r1', 'shape:r2', 'shape:r3'])
+			expect(out.nodes!.map((n) => n.id)).toEqual(['r1', 'r2', 'r3'])
 		})
 	})
 
@@ -425,11 +434,11 @@ describe('Export (tldraw → OCIF)', () => {
 			const outOne: OcifFile = JSON.parse(
 				await serializeTldrawRecordsToOcif(records, { pageId: 'page:one' })
 			)
-			expect(outOne.nodes!.map((n) => n.id)).toEqual(['shape:on-one'])
+			expect(outOne.nodes!.map((n) => n.id)).toEqual(['on-one'])
 
 			// Defaults to the first page when none is given
 			const outDefault: OcifFile = JSON.parse(await serializeTldrawRecordsToOcif(records))
-			expect(outDefault.nodes!.map((n) => n.id)).toEqual(['shape:on-one'])
+			expect(outDefault.nodes!.map((n) => n.id)).toEqual(['on-one'])
 		})
 	})
 
@@ -466,10 +475,11 @@ describe('Export (tldraw → OCIF)', () => {
 				],
 			})
 
-			const node = out.nodes!.find((n) => n.id === 'shape:text1')!
-			const rect = node.data!.find((d) => d.type === '@ocif/rect')!
-			expect(rect.text).toBe('Hello')
-			expect(rect.strokeColor).toBe('transparent')
+			// Legacy input (text on a transparent rect) is exported the standard
+			// way: a node showing a text/plain resource, styled by textstyle.
+			const node = out.nodes!.find((n) => n.id === 'text1')!
+			expect(textOf(out, node)).toBe('Hello')
+			expect(node.data!.find((d) => d.type === '@ocif/rect')).toBeUndefined()
 
 			const style = node.data!.find((d) => d.type === '@ocif/textstyle')!
 			expect(style.fontSizePx).toBe(32)
@@ -568,7 +578,7 @@ describe('Export (tldraw → OCIF)', () => {
 				],
 			})
 
-			const node = out.nodes!.find((n) => n.id === 'shape:mystery')!
+			const node = out.nodes!.find((n) => n.id === 'mystery')!
 			// The placeholder rect is not exported — the original data is
 			expect(node.data).toEqual([weird])
 			expect(node.position).toEqual([50, 60])
@@ -591,7 +601,7 @@ describe('Export (tldraw → OCIF)', () => {
 				],
 			})
 
-			const node = out.nodes!.find((n) => n.id === 'shape:rect1')!
+			const node = out.nodes!.find((n) => n.id === 'rect1')!
 			expect(node.data!.find((d) => d.type === '@ocif/rect')).toBeDefined()
 			expect(node.data!.find((d) => d.type === '@someapp/annotation')).toEqual(extra)
 		})
