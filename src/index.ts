@@ -18,6 +18,7 @@ export {
 
 // Types
 export type {
+	OcifExtension,
 	OcifFile,
 	OcifFileParseError,
 	OcifNode,

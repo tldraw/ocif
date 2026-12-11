@@ -79,6 +79,7 @@ OcifNode
 OcifResource
 OcifRepresentation
 OcifSchema
+OcifExtension
 OcifFileParseError
 ```
 
@@ -89,40 +90,61 @@ OcifFileParseError
 - `@ocif/rect` — rectangles (and geo variants like diamond, star, triangle, etc.)
 - `@ocif/oval` — ellipses / circles
 - `@ocif/path` — SVG paths / freehand drawing
-- `@ocif/arrow` — arrows with markers
+- `@ocif/arrow` — arrows with markers (`none` / `arrowhead`; tldraw's other arrowhead styles are kept alongside)
+- Missing properties take the spec defaults (stroke width 1, stroke `#FFFFFF`, no fill). tldraw has one color per shape, so a shape with only a `fillColor` takes its color from the fill.
+
+### Text
+
+- Text is a resource, as the spec defines it: a node showing a `text/plain` resource imports as a text shape, or as the label of its rect, oval, or arrow.
+- tldraw text, geo labels, arrow labels, and sticky notes export the same way: a `text/plain` resource plus `@ocif/textstyle`.
+- `@ocif/textstyle` sets font size, family, color, and alignment. A root node's text style is the default for the whole canvas.
 
 ### Structural extensions
 
-- `@ocif/edge` — directed/undirected edges between nodes
-- `@ocif/group` — grouping nodes together
-- `@ocif/hyperedge` — many-to-many relationships
-- Node `parent` property — frame containment / nesting
-
-### Style extensions
-
-- `@ocif/textstyle` — font size, family, color, alignment
+- `@ocif/edge` — `directed: false` imports as an arrow without arrowheads. `rel` and the other edge properties survive a round trip.
+- `@ocif/group` — grouping nodes together, including nested groups; `cascadeDelete` is kept.
+- `@ocif/hyperedge` — drawn as arrows (every `in` endpoint to every `out` endpoint, and a chain through undirected ones; a missing `direction` means `undir`). The hyperedge itself is exported unchanged, without the drawn arrows. Deleting all of its arrows deletes it.
+- `@ocif/inherit` — properties a node leaves undefined are taken from its source node (honouring `include` / `exclude`).
+- Node `parent` property: positions are local to the parent. Frames and other rendered parents become tldraw parents. Nodes that render nothing, such as transform-only nodes and the root node, offset their children and are kept for export.
+- `rootNode` — the root node is not rendered (per the spec) and is kept on export.
 
 ### Layout
 
-- Node `scale` property — uniform scale factor (v0.7.0 core property; array scales use the first component)
 - Node `rotation` property — degrees per the spec, converted to/from tldraw's radians
+- Node `scale` property — tldraw applies the first component; non-uniform scales are written back unchanged if not edited
+- `@ocif/global-positions` — recomputed on export, since nodes may have moved
 
 ### Resources
 
-- Image, video, and bookmark assets with representations (first representation is the default, later ones are fallbacks, per the spec)
+- Image, video, and bookmark assets with representations (first representation is the default, later ones are fallbacks, per the spec). Fallback representations and resource extension data survive a round trip.
 
 ### Interoperability
 
-- Unknown node extensions are preserved on import (in `shape.meta`) and re-exported unchanged, as required by the OCIF spec
+OCIF requires apps to keep content they don't support. These all survive an import/export round trip unchanged:
+
+- unknown node extensions, and other node properties (`comment`, `deleteWithParent`, `rotationAxis`, a z coordinate, …)
+- nodes tldraw does not render, such as transform-only nodes, port targets, the root node, and relations between them
+- resources tldraw cannot show (audio, nested canvases, …)
+- canvas-level extensions (e.g. `@ocif/canvas-viewport`)
+- `schemas` entries for custom extensions that are still used
+
+IDs are kept: tldraw's `shape:` / `asset:` prefixes are not written to OCIF files. References to deleted nodes are removed on export, so deleted members leave their group and edges to deleted nodes are dropped.
+
+Built-in `@ocif/*` extensions get no `schemas` entry (the spec maps them automatically). Older pre-v0.7 type names such as `@ocif/node/rect` are accepted on import.
 
 ### Not yet implemented
 
-- `@ocif/ports` anchor points (schema registered, but arrow bindings use center anchors)
-- `@ocif/inherit`, `@ocif/global-positions`, `rootNode`, `rotationAxis`, non-uniform `scale`
+These are kept unchanged on export, but tldraw doesn't act on them:
+
+- `@ocif/ports` anchor points (arrow bindings use center anchors)
+- `@ocif/page`, `@ocif/anchored-node`, `@ocif/theme-define` / `@ocif/theme-use`
+- `@ocif/canvas-viewport` (not applied to the camera)
+- `rotationAxis`, and rotation and scale of parents that tldraw doesn't render
 
 ### tldraw-specific extensions
 
-- `@tldraw/node/note` — sticky notes
+- `@tldraw/node/note` — sticky notes (also written as a filled `@ocif/rect` with a text resource, so other apps show them)
+- `@tldraw/node/text` — text auto-sizing
 - `@tldraw/node/embed` — embedded content (YouTube, etc.)
 - `@tldraw/node/bookmark` — bookmarks with metadata
 - `@tldraw/node/highlight` — highlighter strokes
