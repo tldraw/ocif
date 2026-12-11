@@ -89,7 +89,7 @@ OcifFileParseError
 
 - `@ocif/rect` — rectangles (and geo variants like diamond, star, triangle, etc.)
 - `@ocif/oval` — ellipses / circles
-- `@ocif/path` — SVG paths / freehand drawing
+- `@ocif/path` — SVG paths / freehand drawing. tldraw draws polylines, so curves and arcs are sampled into points; an unedited drawing exports its original path, curves included.
 - `@ocif/arrow` — arrows with markers (`none` / `arrowhead`; tldraw's other arrowhead styles are kept alongside)
 - Missing properties take the spec defaults (stroke width 1, stroke `#FFFFFF`, no fill). tldraw has one color per shape, so a shape with only a `fillColor` takes its color from the fill.
 
@@ -97,12 +97,13 @@ OcifFileParseError
 
 - Text is a resource, as the spec defines it: a node showing a `text/plain` resource imports as a text shape, or as the label of its rect, oval, or arrow.
 - tldraw text, geo labels, arrow labels, and sticky notes export the same way: a `text/plain` resource plus `@ocif/textstyle`.
-- `@ocif/textstyle` sets font size, family, color, and alignment. A root node's text style is the default for the whole canvas.
+- `@ocif/textstyle` sets font size, family, color, alignment, and bold/italic (applied to the whole text). A root node's text style is the default for the whole canvas.
+- Text exports one line per paragraph, heading, or list item (`- ` / `1. ` markers), with line breaks kept.
 
 ### Structural extensions
 
-- `@ocif/edge` — `directed: false` imports as an arrow without arrowheads. `rel` and the other edge properties survive a round trip, as do edge ends tldraw can't bind (nodes it doesn't render, such as ports).
-- `@ocif/group` — grouping nodes together, including nested groups; `cascadeDelete` is kept.
+- `@ocif/edge` — an edge points from `start` to `end`; a tldraw arrow whose only arrowhead is at its start exports with `start` and `end` swapped. `directed: false` imports as an arrow without arrowheads. `rel` and the other edge properties survive a round trip, as do edge ends tldraw can't bind (nodes it doesn't render, such as ports).
+- `@ocif/group` — grouping nodes together, including nested groups; `cascadeDelete` is kept. A group is membership only, so a group node's `rotation` doesn't move its members (it's kept for export). Rotating a group in tldraw rotates its members, and their exported positions and rotations include it.
 - `@ocif/hyperedge` — drawn as arrows (every `in` endpoint to every `out` endpoint, and a chain through undirected ones; a missing `direction` means `undir`). The hyperedge itself is exported unchanged, without the drawn arrows. Deleting all of its arrows deletes it.
 - `@ocif/inherit` — properties a node leaves undefined are taken from its source node (honouring `include` / `exclude`).
 - Node `parent` property (including an inherited one): positions are local to the parent. Frames and other rendered parents become tldraw parents. Nodes that render nothing, such as transform-only nodes and the root node, transform their children and are kept for export.
@@ -117,7 +118,7 @@ OcifFileParseError
 
 ### Resources
 
-- Image, video, and bookmark assets with representations (first representation is the default, later ones are fallbacks, per the spec). Fallback representations and resource extension data survive a round trip.
+- Image, video, and bookmark assets with representations. The first representation tldraw can show is used: the spec makes the first the default and later ones fallbacks, so a PDF followed by a PNG shows the PNG. Inline `content` (base64, or text such as SVG) becomes a `data:` URL. Locations tldraw can't load (relative paths, `file:` URLs) are kept as data, not shown. Fallback representations and resource extension data survive a round trip.
 
 ### Interoperability
 
@@ -131,7 +132,9 @@ OCIF requires apps to keep content they don't support. These all survive an impo
 
 IDs are kept: tldraw's `shape:` / `asset:` prefixes are not written to OCIF files, and IDs that already had such a prefix (files from older versions of this plugin) come back unchanged. References to deleted nodes are removed on export, so deleted members leave their group and edges to deleted nodes are dropped.
 
-Built-in `@ocif/*` extensions get no `schemas` entry (the spec maps them automatically). Older pre-v0.7 type names such as `@ocif/node/rect` are accepted on import.
+Built-in `@ocif/*` extensions get no `schemas` entry (the spec maps them automatically). A file's own name for a built-in schema (for example `@example/ellipse` mapped to the `oval.json` URI) is read as that built-in, and written back under the built-in name.
+
+Only OCIF v0.7 files are accepted (`ocif` must name v0.7 or a v0.7.x release). Within a v0.7 file, older type names such as `@ocif/node/rect` are read as their current names (`@ocif/rect`).
 
 ### Not yet implemented
 
@@ -149,6 +152,7 @@ These are kept unchanged on export, but tldraw doesn't act on them:
 - `@tldraw/node/embed` — embedded content (YouTube, etc.)
 - `@tldraw/node/bookmark` — bookmarks with metadata
 - `@tldraw/node/highlight` — highlighter strokes
+- `@tldraw/node/line` — line shapes (points and spline style; also written as an `@ocif/path`)
 
 ## Development
 

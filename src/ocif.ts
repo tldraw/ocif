@@ -19,32 +19,65 @@ import {
 
 /**
  * Extract plain text from a tldraw rich text (TipTap / ProseMirror JSON) object.
+ * Each text block (paragraph, heading, list item, …) becomes a line, hard
+ * breaks become newlines, and list items get a `- ` / `1. ` marker.
  *
  * We keep our own lightweight implementation so that we don't depend on
  * internal tldraw utilities that may not be exported from the public API.
  */
 function renderPlaintextFromRichText(richText: any): string {
 	if (!richText) return ''
+	const lines: string[] = []
 
-	function extractText(node: any): string {
+	const inline = (node: any): string => {
 		if (!node) return ''
-		if (node.text) return node.text
-
-		if (node.content && Array.isArray(node.content)) {
-			return node.content
-				.map((child: any, i: number) => {
-					const text = extractText(child)
-					// Add newlines between paragraph-level blocks
-					if (child.type === 'paragraph' && i > 0) return '\n' + text
-					return text
-				})
-				.join('')
-		}
-
-		return ''
+		if (typeof node.text === 'string') return node.text
+		if (node.type === 'hardBreak') return '\n'
+		return Array.isArray(node.content) ? node.content.map(inline).join('') : ''
 	}
 
-	return extractText(richText)
+	const block = (node: any, prefix = '') => {
+		if (!node) return
+		const children: any[] = Array.isArray(node.content) ? node.content : []
+		const isTextBlock =
+			typeof node.text === 'string' ||
+			node.type === 'hardBreak' ||
+			(children.length > 0 && children.every((c) => typeof c.text === 'string' || c.type === 'hardBreak')) ||
+			(children.length === 0 && node.type !== 'doc' && !/List$/.test(node.type ?? ''))
+		if (isTextBlock) {
+			lines.push(prefix + inline(node))
+			return
+		}
+		if (node.type === 'bulletList' || node.type === 'orderedList' || node.type === 'taskList') {
+			const start = typeof node.attrs?.start === 'number' ? node.attrs.start : 1
+			children.forEach((item, i) =>
+				block(item, node.type === 'orderedList' ? `${start + i}. ` : '- ')
+			)
+			return
+		}
+		// Containers (doc, list items, blockquotes): the prefix marks only the
+		// first line of a list item.
+		children.forEach((child, i) => block(child, i === 0 ? prefix : prefix ? ' '.repeat(prefix.length) : ''))
+	}
+
+	block(richText)
+	return lines.join('\n')
+}
+
+/** Rich text for plain text, with `@ocif/textstyle`'s bold/italic applied to all of it. */
+function styledRichText(text: string, style: Record<string, any> = {}): any {
+	const richText: any = toRichText(text)
+	const marks = [
+		...(style.bold === true ? [{ type: 'bold' }] : []),
+		...(style.italic === true ? [{ type: 'italic' }] : []),
+	]
+	if (marks.length === 0) return richText
+	const walk = (node: any) => {
+		if (typeof node?.text === 'string') node.marks = [...(node.marks ?? []), ...marks]
+		if (Array.isArray(node?.content)) node.content.forEach(walk)
+	}
+	walk(richText)
+	return richText
 }
 
 /** Whether any text node in the rich text carries the given mark (e.g. 'bold', 'italic'). */
@@ -248,14 +281,30 @@ function normalizeExtensionType(type: string): string {
 	return match ? `@ocif/${match[1]}` : type
 }
 
-function normalizeNode(node: OcifNode): OcifNode {
+/**
+ * Schema names a file maps to a built-in schema URI (`@example/ellipse` →
+ * `.../extensions/oval.json`), by the built-in name (`@ocif/oval`) they stand for.
+ */
+function builtinSchemaAliases(schemas: unknown): Map<string, string> {
+	const aliases = new Map<string, string>()
+	for (const schema of Array.isArray(schemas) ? schemas : []) {
+		if (!isObject(schema) || typeof schema.name !== 'string' || typeof schema.uri !== 'string') continue
+		const match = /^https:\/\/spec\.canvasprotocol\.org\/v0\.7(?:\.\d+)?\/extensions\/([a-z0-9-]+)\.json$/.exec(
+			schema.uri
+		)
+		if (match && !schema.name.startsWith('@ocif/')) aliases.set(schema.name, `@ocif/${match[1]}`)
+	}
+	return aliases
+}
+
+function normalizeNode(node: OcifNode, aliases: Map<string, string> = new Map()): OcifNode {
 	if (!Array.isArray(node.data)) return node.data === undefined ? node : { ...node, data: [] }
 	return {
 		...node,
 		data: node.data
 			.filter((d) => isObject(d) && typeof d.type === 'string')
 			.map((d) => {
-				const type = normalizeExtensionType(d.type)
+				const type = aliases.get(d.type) ?? normalizeExtensionType(d.type)
 				return type === d.type ? d : { ...d, type }
 			}),
 	}
@@ -438,21 +487,40 @@ function scaleShape(shape: any, sx: number, sy: number) {
 export async function serializeTldrawToOcif(editor: Editor): Promise<string> {
 	return serializeTldrawRecordsToOcif(editor.store.allRecords(), {
 		pageId: editor.getCurrentPageId(),
-		resolveAssetSrc: async (asset) => {
-			let src = asset.props.src
-			if (!src || src.startsWith('data:')) return src
-			try {
-				if (!src.startsWith('http')) {
-					src = (await editor.resolveAssetUrl(asset.id, { shouldResolveToOriginal: true })) || ''
-				}
-				// Convert to base64 data URL for portability (same as TLDR export)
-				return await FileHelpers.blobToDataUrl(await (await fetch(src)).blob())
-			} catch {
-				// If conversion fails, keep the original src
-				return asset.props.src
-			}
-		},
+		resolveAssetSrc: (asset) =>
+			inlineAssetSrc(asset, () => editor.resolveAssetUrl(asset.id, { shouldResolveToOriginal: true })),
 	})
+}
+
+/**
+ * The asset's data as a `data:` URL, for a portable file, or its current
+ * `src` when it can't be fetched. Never embeds an error page or the host page.
+ *
+ * @internal
+ */
+export async function inlineAssetSrc(
+	asset: any,
+	resolveUrl: () => Promise<string | null | undefined>,
+	fetchImpl: typeof fetch = fetch
+): Promise<string | undefined> {
+	let src: string | undefined = asset.props.src
+	if (!src || src.startsWith('data:')) return src
+	try {
+		if (!src.startsWith('http')) src = (await resolveUrl()) || ''
+		// Without a URL, fetch('') would load the current page.
+		if (!src) return asset.props.src
+		const res = await fetchImpl(src)
+		// Don't embed an error page as the image.
+		if (!res.ok) return asset.props.src
+		const blob = await res.blob()
+		const kind = asset.type === 'video' ? 'video/' : 'image/'
+		if (blob.type && !blob.type.startsWith(kind)) return asset.props.src
+		// Convert to base64 data URL for portability (same as TLDR export)
+		return await FileHelpers.blobToDataUrl(blob)
+	} catch {
+		// If conversion fails, keep the original src
+		return asset.props.src
+	}
 }
 
 interface OrderedShape {
@@ -465,6 +533,8 @@ interface OrderedShape {
 	/** Position relative to the anchor (or the page). */
 	localX: number
 	localY: number
+	/** Rotation relative to the anchor (or the page), in radians. */
+	localRotation: number
 }
 
 /**
@@ -517,7 +587,8 @@ export async function serializeTldrawRecordsToOcif(
 		rotation: number,
 		anchorId: string | null,
 		accX: number,
-		accY: number
+		accY: number,
+		accRotation: number
 	) => {
 		const children = childrenByParent.get(parentId)
 		if (!children) return
@@ -534,9 +605,16 @@ export async function serializeTldrawRecordsToOcif(
 				pageY,
 				pageRotation: rotation + (shape.rotation || 0),
 				anchorId,
-				localX: accX + shape.x,
-				localY: accY + shape.y,
+				localX: 0,
+				localY: 0,
+				localRotation: accRotation + (shape.rotation || 0),
 			}
+			// Groups between the shape and its anchor translate and rotate it.
+			;[entry.localX, entry.localY] = applyTransform(
+				{ x: accX, y: accY, rotation: accRotation, sx: 1, sy: 1 },
+				shape.x,
+				shape.y
+			)
 			ordered.push(entry)
 			// Groups are not OCIF parents (group membership is a separate
 			// relation), so their children keep the group's anchor.
@@ -548,14 +626,15 @@ export async function serializeTldrawRecordsToOcif(
 					entry.pageRotation,
 					anchorId,
 					entry.localX,
-					entry.localY
+					entry.localY,
+					entry.localRotation
 				)
 			} else {
-				visit(shape.id, entry.pageX, entry.pageY, entry.pageRotation, shape.id, 0, 0)
+				visit(shape.id, entry.pageX, entry.pageY, entry.pageRotation, shape.id, 0, 0, 0)
 			}
 		}
 	}
-	visit(pageId, 0, 0, 0, null, 0, 0)
+	visit(pageId, 0, 0, 0, null, 0, 0, 0)
 
 	// --- IDs ---------------------------------------------------------------
 	// Exported IDs are the record IDs without tldraw's `shape:`/`asset:`
@@ -578,7 +657,7 @@ export async function serializeTldrawRecordsToOcif(
 		const imported = record.meta?.ocifId
 		const stripped = tlId.startsWith(prefix) ? tlId.slice(prefix.length) : tlId
 		const candidate =
-			typeof imported === 'string' ? imported : stripped && !stripped.startsWith('#') ? stripped : tlId
+			typeof imported === 'string' ? imported : stripped || tlId
 		idMap.set(tlId, uniqueId(candidate))
 	}
 	const exportedShapes = ordered.filter(({ shape }) => !shape.meta?.ocifDerivedFrom)
@@ -616,6 +695,7 @@ export async function serializeTldrawRecordsToOcif(
 	}
 
 	const passthroughNodeIds = new Set(passthroughNodes.map((n) => n.id))
+	const entryByOcifId = new Map(exportedShapes.map((e) => [ocifId(e.shape.id), e]))
 	const nodes: OcifNode[] = []
 
 	for (const entry of exportedShapes) {
@@ -628,16 +708,30 @@ export async function serializeTldrawRecordsToOcif(
 		// anchor, recorded on import: scales tldraw doesn't apply to children,
 		// and parents it doesn't render. Ignored once the shape is reparented.
 		const recorded = isObject(meta.ocifParentTransform) ? meta.ocifParentTransform : null
-		const parentTransform: Transform2D =
-			recorded && (recorded.anchor ?? null) === entry.anchorId && isObject(recorded.t)
-				? (recorded.t as Transform2D)
-				: IDENTITY
+		const stillApplies =
+			!!recorded && (recorded.anchor ?? null) === entry.anchorId && isObject(recorded.t)
+		let parentTransform: Transform2D = stillApplies ? (recorded!.t as Transform2D) : IDENTITY
 		const hiddenParent: string | undefined =
-			parentTransform !== IDENTITY &&
-			typeof recorded!.parent === 'string' &&
-			passthroughNodeIds.has(recorded!.parent)
+			stillApplies && typeof recorded!.parent === 'string' && passthroughNodeIds.has(recorded!.parent)
 				? recorded!.parent
 				: undefined
+		// Groups and edge arrows are drawn in page coordinates, outside their
+		// OCIF parent: write them back in the parent's coordinates. A parent
+		// tldraw draws may have moved since import, so use where it is now.
+		let frameParent: string | undefined
+		const frame = isObject(meta.ocifParentFrame) ? meta.ocifParentFrame : null
+		if (!stillApplies && !entry.anchorId && frame && typeof frame.parent === 'string' && isObject(frame.t)) {
+			const t = frame.t as Transform2D
+			const live = frame.rendered ? entryByOcifId.get(frame.parent) : undefined
+			if (frame.rendered && !live) {
+				// The parent was deleted: the reference would dangle.
+			} else {
+				frameParent = frame.parent
+				parentTransform = live
+					? { x: live.pageX, y: live.pageY, rotation: live.pageRotation, sx: t.sx, sy: t.sy }
+					: t
+			}
+		}
 
 		if (shape.type === 'group') {
 			const members = (childrenByParent.get(shape.id) ?? [])
@@ -674,6 +768,14 @@ export async function serializeTldrawRecordsToOcif(
 			node = converted.node
 			node.id = id
 			delete node.scale
+			// A size too small for tldraw was drawn at the minimum: unless it
+			// was resized, write the original back.
+			if (Array.isArray(meta.ocifSize) && node.size) {
+				const drawn = meta.ocifSize.map((v: unknown, i: number) =>
+					i < 2 ? Math.max(MIN_SIZE, num(v, 100)) : v
+				)
+				if (node.size.every((v, i) => Math.abs(v - drawn[i]) < 1e-6)) node.size = meta.ocifSize
+			}
 			if (ownSx !== 1 || ownSy !== 1) {
 				node.scale =
 					sameAsImported && meta.ocifScale !== undefined
@@ -681,6 +783,14 @@ export async function serializeTldrawRecordsToOcif(
 						: ownSx === ownSy
 							? ownSx
 							: [ownSx, ownSy]
+			}
+			if (
+				shape.type === 'draw' &&
+				typeof meta.ocifPath === 'string' &&
+				meta.ocifPathKey === segmentsKey(shape.props.segments)
+			) {
+				const pathExt = node.data!.find((d) => d.type === '@ocif/path')
+				if (pathExt) pathExt.path = meta.ocifPath
 			}
 			if (converted.text !== undefined) node.resource = textResourceFor(shape, id, converted.text)
 			if (meta.ocifUnknownPrimary) {
@@ -694,8 +804,13 @@ export async function serializeTldrawRecordsToOcif(
 			// couldn't bind (nodes it doesn't render), the original targets.
 			const terminals = arrowTerminals.get(shape.id) ?? {}
 			const unbound = isObject(meta.ocifEdgeUnbound) ? meta.ocifEdgeUnbound : {}
-			const edgeStart = terminals.start ? ocifId(terminals.start) : unbound.start
-			const edgeEnd = terminals.end ? ocifId(terminals.end) : unbound.end
+			const atStart = terminals.start ? ocifId(terminals.start) : unbound.start
+			const atEnd = terminals.end ? ocifId(terminals.end) : unbound.end
+			// An edge points at its `end`: an arrow whose only head is at its
+			// start terminal points from its end terminal to its start one.
+			const reversed = shape.type === 'arrow' && isReversedArrow(shape.props)
+			const edgeStart = reversed ? atEnd : atStart
+			const edgeEnd = reversed ? atStart : atEnd
 			if (shape.type === 'arrow' && (edgeStart || edgeEnd)) {
 				const edge: OcifExtension = { type: '@ocif/edge' }
 				if (edgeStart) edge.start = edgeStart
@@ -712,7 +827,8 @@ export async function serializeTldrawRecordsToOcif(
 
 		const [localX, localY] = invertTransform(parentTransform, entry.localX, entry.localY)
 		node.position = [localX, localY]
-		node.rotation = radiansToDegrees((shape.rotation || 0) - parentTransform.rotation)
+		node.rotation = radiansToDegrees(entry.localRotation - parentTransform.rotation)
+		if (typeof meta.ocifGroupRotation === 'number') node.rotation += meta.ocifGroupRotation
 
 		// Re-emit extensions we don't understand, unchanged (OCIF requires
 		// unknown extensions to survive the round trip). Cached global
@@ -736,6 +852,8 @@ export async function serializeTldrawRecordsToOcif(
 
 		if (entry.anchorId) node.parent = ocifId(entry.anchorId)
 		if (hiddenParent) node.parent = hiddenParent
+		// Groups and edges tldraw doesn't nest keep the parent they had.
+		if (frameParent) node.parent = frameParent
 		if (typeof meta.ocifZ === 'number') {
 			node.position = [node.position![0], node.position![1], meta.ocifZ]
 		}
@@ -921,6 +1039,18 @@ export function parseOcifFile({
 
 	try {
 		const records: TLRecord[] = []
+		// A record tldraw would reject fails the whole store, so each one is
+		// checked as it's made: a node or resource tldraw can't hold is kept as
+		// data instead, before anything (edges, children) refers to it.
+		const validators = schema.types as Record<string, { validate: (r: unknown) => unknown }>
+		const isValid = (record: any) => {
+			try {
+				validators[record.typeName]?.validate(record)
+				return true
+			} catch {
+				return false
+			}
+		}
 		const passthrough: OcifPassthrough = {
 			nodes: [],
 			resources: [],
@@ -932,9 +1062,12 @@ export function parseOcifFile({
 		// Normalize nodes; first occurrence wins on duplicate IDs.
 		const nodes: OcifNode[] = []
 		const nodeById = new Map<string, OcifNode>()
+		// Extensions named by an alias of a built-in schema are read (and
+		// written back) under the built-in name.
+		const aliases = builtinSchemaAliases(data.schemas)
 		for (const raw of Array.isArray(data.nodes) ? data.nodes : []) {
 			if (!isObject(raw) || typeof raw.id !== 'string' || nodeById.has(raw.id)) continue
-			const node = normalizeNode(raw as OcifNode)
+			const node = normalizeNode(raw as OcifNode, aliases)
 			nodes.push(node)
 			nodeById.set(node.id, node)
 		}
@@ -959,6 +1092,7 @@ export function parseOcifFile({
 			rootTextStyle,
 		}
 		const resourceById = new Map<string, OcifResource>()
+		const usedAssetIds = new Set<string>()
 		for (const resource of Array.isArray(data.resources) ? data.resources : []) {
 			if (!isObject(resource) || typeof resource.id !== 'string') continue
 			if (resourceById.has(resource.id)) continue
@@ -971,8 +1105,15 @@ export function parseOcifFile({
 				continue
 			}
 			const assetResult = convertOcifResourceToTldrawAsset(resource)
-			if (assetResult) {
-				records.push(assetResult.asset)
+			if (assetResult && isValid(assetResult.asset)) {
+				const asset: any = assetResult.asset
+				// `pic` and `asset:pic` map to the same tldraw ID: give the later
+				// one a free ID and record its OCIF ID.
+				const base = asset.id
+				for (let i = 1; usedAssetIds.has(asset.id); i++) asset.id = `${base}-${i}`
+				if (asset.id !== base) asset.meta = { ...asset.meta, ocifId: resource.id }
+				usedAssetIds.add(asset.id)
+				records.push(asset)
 				ctx.assetIds.set(resource.id, assetResult.asset.id)
 				ctx.assetType.set(resource.id, (assetResult.asset as any).type)
 				if (assetResult.altText) ctx.altText.set(resource.id, assetResult.altText)
@@ -983,26 +1124,35 @@ export function parseOcifFile({
 
 		if (Array.isArray(data.data)) passthrough.data = data.data
 		if (Array.isArray(data.schemas)) {
+			// Built-in and tldraw schemas are implied; other names (custom
+			// extensions, and aliases still used in data we pass through) are
+			// kept, and written back while something uses them.
 			passthrough.schemas = data.schemas.filter(
 				(s) =>
 					isObject(s) &&
 					!(typeof s.name === 'string' && /^@(ocif|tldraw)\//.test(s.name)) &&
-					!(typeof s.uri === 'string' && s.uri.startsWith('https://spec.canvasprotocol.org/'))
+					!(typeof s.name !== 'string' && typeof s.uri === 'string' && s.uri.startsWith('https://spec.canvasprotocol.org/'))
 			)
 		}
 
 		// --- Nodes → shapes ---------------------------------------------------
 		const shapeByNodeId = new Map<string, any>()
 		const shapeByTlId = new Map<string, any>()
+		const nodeIdByTlId = new Map<string, string>()
 		const addShape = (nodeId: string, shape: any) => {
-			// An ID that already had tldraw's prefix (older exports of this
-			// plugin) is written back unchanged, so references to it still match.
-			if (nodeById.has(nodeId) && nodeId.startsWith('shape:')) {
+			// Distinct OCIF IDs can map to the same tldraw ID (`a` and `shape:a`):
+			// give the later one a free tldraw ID.
+			const base = shape.id
+			for (let i = 1; shapeByTlId.has(shape.id); i++) shape.id = `${base}-${i}`
+			// Record the OCIF ID when export couldn't derive it from the tldraw
+			// ID, so references to it still match.
+			if (nodeById.has(nodeId) && (shape.id !== `shape:${nodeId}` || nodeId.startsWith('#'))) {
 				shape.meta = { ...shape.meta, ocifId: nodeId }
 			}
 			records.push(shape)
 			shapeByNodeId.set(nodeId, shape)
 			shapeByTlId.set(shape.id, shape)
+			nodeIdByTlId.set(shape.id, nodeId)
 		}
 		const groupNodes: OcifNode[] = []
 		const edgeOnlyNodes: OcifNode[] = []
@@ -1055,17 +1205,27 @@ export function parseOcifFile({
 			const extras = omitKeys(node, [...MODELED_NODE_KEYS])
 			if (Object.keys(extras).length > 0) shape.meta.ocifNodeExtras = extras
 			if (effective.scale !== undefined) shape.meta.ocifScale = effective.scale
+			if (Array.isArray(effective.size) && effective.size.some((v) => typeof v === 'number' && v < MIN_SIZE)) {
+				shape.meta.ocifSize = effective.size
+			}
+			// A path drawn as a polyline keeps its original SVG (curves, arcs)
+			// for export, as long as the drawing isn't edited.
+			const pathExt = [...consumed].find((d) => d.type === '@ocif/path')
+			if (shape.type === 'draw' && typeof pathExt?.path === 'string') shape.meta.ocifPath = pathExt.path
 			if (typeof node.position?.[2] === 'number') shape.meta.ocifZ = node.position[2]
 			if (typeof effective.resource === 'string') {
 				if (!consumedResource) shape.meta.ocifResourceRef = effective.resource
 				else if (ctx.text.has(effective.resource)) shape.meta.ocifTextResource = effective.resource
 			}
 			shape.meta = jsonClone(shape.meta)
-
-			if (!shapeByTlId.has(shape.id)) {
-				addShape(node.id, shape)
-				pendingRelations.push({ node, shape })
+			if (!isValid(shape)) {
+				passthrough.nodes.push(node)
+				pendingRelations.push({ node, shape: null })
+				continue
 			}
+
+			addShape(node.id, shape)
+			pendingRelations.push({ node, shape })
 		}
 
 		// --- Parent-child (OCIF `parent`) ---------------------------------------
@@ -1110,6 +1270,23 @@ export function parseOcifFile({
 			return info
 		}
 		/** Scale of a rendered node's local coordinate system, in tldraw page units. */
+		/**
+		 * The page transform of a node's local coordinate system: its own
+		 * transform and its ancestors' (the root has none). For shapes drawn
+		 * in page coordinates whose OCIF parent tldraw doesn't nest them in.
+		 */
+		const parentFrame = (parentId: string) => {
+			let t = IDENTITY
+			const seen = new Set<string>()
+			for (let id: unknown = parentId; typeof id === 'string' && !seen.has(id); ) {
+				seen.add(id)
+				const n = effectiveOf(id)
+				if (!n) break
+				if (id !== rootId) t = composeTransform(nodeTransform(n), t)
+				id = n.parent
+			}
+			return { parent: parentId, t, rendered: shapeByNodeId.has(parentId) }
+		}
 		const coordinateScaleOf = (nodeId: string): [number, number] => {
 			const [sx, sy] = nodeScale(effectiveOf(nodeId)?.scale)
 			const { t } = parentInfoOf(nodeId)
@@ -1173,6 +1350,12 @@ export function parseOcifFile({
 				if (otherData.length > 0) meta.ocifExtensions = otherData
 				const extras = omitKeys(groupNode, [...MODELED_NODE_KEYS])
 				if (Object.keys(extras).length > 0) meta.ocifNodeExtras = extras
+				// An OCIF group is membership only: its rotation doesn't move its
+				// members, but a tldraw group's would. Keep it aside.
+				const groupRotation = num(effectiveOf(groupNode.id)?.rotation, 0)
+				if (groupRotation !== 0) meta.ocifGroupRotation = groupRotation
+				const groupParent = effectiveOf(groupNode.id)?.parent
+				if (typeof groupParent === 'string') meta.ocifParentFrame = parentFrame(groupParent)
 
 				const groupShape = {
 					id: toShapeId(groupNode.id),
@@ -1180,7 +1363,7 @@ export function parseOcifFile({
 					type: 'group',
 					x: groupX,
 					y: groupY,
-					rotation: degreesToRadians(num(groupNode.rotation, 0)),
+					rotation: 0,
 					index: 'a1' as any,
 					parentId,
 					isLocked: false,
@@ -1188,10 +1371,6 @@ export function parseOcifFile({
 					meta: jsonClone(meta),
 					props: {},
 				} as any
-				if (shapeByTlId.has(groupShape.id)) {
-					passthrough.nodes.push(groupNode)
-					continue
-				}
 				addShape(groupNode.id, groupShape)
 
 				// tldraw children are relative to their group parent.
@@ -1254,11 +1433,8 @@ export function parseOcifFile({
 			const endCenter = centerOf(endId)
 			if (!startCenter || !endCenter) return false
 
-			const arrowShapeId = toShapeId(idBase)
-			if (shapeByTlId.has(arrowShapeId)) return false
-
-			addShape(idBase, {
-				id: arrowShapeId,
+			const arrow: any = {
+				id: toShapeId(idBase),
 				typeName: 'shape' as const,
 				type: 'arrow',
 				x: startCenter.x,
@@ -1287,10 +1463,11 @@ export function parseOcifFile({
 					scale: 1,
 					elbowMidPoint: 0,
 				},
-			})
+			}
+			addShape(idBase, arrow)
 
-			pushArrowBinding(`binding:${idBase}-start`, arrowShapeId, toShapeId(startId), 'start')
-			pushArrowBinding(`binding:${idBase}-end`, arrowShapeId, toShapeId(endId), 'end')
+			pushArrowBinding(`binding:${idBase}-start`, arrow.id, shapeByNodeId.get(startId)!.id, 'start')
+			pushArrowBinding(`binding:${idBase}-end`, arrow.id, shapeByNodeId.get(endId)!.id, 'end')
 			return true
 		}
 
@@ -1335,6 +1512,8 @@ export function parseOcifFile({
 				const edge = edges[0]
 				const meta: Record<string, any> = { ocifEdge: omitKeys(edge, ['type', 'start', 'end']) }
 				if (others.length > 0) meta.ocifExtensions = others
+				const edgeParent = effectiveOf(node.id)?.parent
+				if (typeof edgeParent === 'string') meta.ocifParentFrame = parentFrame(edgeParent)
 				const extras = omitKeys(node, [...MODELED_NODE_KEYS])
 				if (Object.keys(extras).length > 0) meta.ocifNodeExtras = extras
 				if (synthesizeArrow(node.id, edge.start, edge.end, { directed: edge.directed !== false, meta })) {
@@ -1367,8 +1546,9 @@ export function parseOcifFile({
 				}
 				const [own, ...rest] = edges
 				const unbound: Record<string, string> = {}
+				const reversed = isReversedArrow(shape.props)
 				for (const terminal of ['start', 'end'] as const) {
-					const targetId = own[terminal]
+					const targetId = own[reversed ? (terminal === 'start' ? 'end' : 'start') : terminal]
 					if (typeof targetId !== 'string') continue
 					const target = shapeByNodeId.get(targetId)
 					if (target && target !== shape) {
@@ -1412,7 +1592,11 @@ export function parseOcifFile({
 		// Assign unique ascending fractional indexes per parent so z-order
 		// follows the OCIF node order instead of colliding on 'a1'. Groups sit
 		// at their own node's place; arrows drawn for relations go on top.
-		const nodeOrder = new Map(nodes.map((n, i) => [toShapeId(n.id), i]))
+		const nodeOrder = new Map<string, number>()
+		nodes.forEach((n, i) => {
+			const shape = shapeByNodeId.get(n.id)
+			if (shape) nodeOrder.set(shape.id, i)
+		})
 		const shapesByParent = new Map<string, any[]>()
 		for (const r of records) {
 			if (r.typeName !== 'shape') continue
@@ -1431,6 +1615,33 @@ export function parseOcifFile({
 			siblings.forEach((s, i) => {
 				s.index = indices[i]
 			})
+		}
+
+		// Last resort: a shape that became invalid after it was checked (while
+		// placing it) would fail the whole store, so keep its node as data.
+		for (const record of [...records] as any[]) {
+			if (record.typeName !== 'shape' || isValid(record)) continue
+			records.splice(records.indexOf(record), 1)
+			const nodeId = nodeIdByTlId.get(record.id)
+			const node = nodeId !== undefined ? nodeById.get(nodeId) : undefined
+			if (node && !passthrough.nodes.includes(node)) passthrough.nodes.push(node)
+			// Its children move to its parent, where they are on screen.
+			for (const child of records as any[]) {
+				if (child.typeName !== 'shape' || child.parentId !== record.id) continue
+				;[child.x, child.y] = applyTransform(
+					{ x: record.x, y: record.y, rotation: record.rotation || 0, sx: 1, sy: 1 },
+					child.x,
+					child.y
+				)
+				child.rotation = (child.rotation || 0) + (record.rotation || 0)
+				child.parentId = record.parentId
+			}
+		}
+
+		for (const record of records as any[]) {
+			if (record.typeName === 'shape' && typeof record.meta?.ocifPath === 'string') {
+				record.meta.ocifPathKey = segmentsKey(record.props.segments)
+			}
 		}
 
 		// Filter out any records that might be invalid or have broken references
@@ -1650,6 +1861,42 @@ function textStyleFor(props: any, colorName: string, align: string): OcifExtensi
 	}
 }
 
+// tldraw's note size and text metrics (NoteShapeUtil, TextShapeUtil, theme).
+const NOTE_SIZE = 200
+const TEXT_FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
+const TEXT_LINE_HEIGHT = 1.35
+
+/** The size a shape is drawn at, for shapes without `w`/`h` props too. */
+function shapeSize(shape: any): [number, number] {
+	const p = shape.props ?? {}
+	const scale = typeof p.scale === 'number' ? p.scale : 1
+	switch (shape.type) {
+		case 'draw':
+		case 'highlight':
+			return calculateDrawShapeSize(p.segments)
+		case 'note':
+			return [NOTE_SIZE * scale, (NOTE_SIZE + (p.growY || 0)) * scale]
+		case 'text': {
+			// tldraw measures text in the DOM; estimate the height from the lines.
+			const lines = Math.max(1, renderPlaintextFromRichText(p.richText).split('\n').length)
+			const lineHeight = (TEXT_FONT_SIZES[p.size] ?? 24) * TEXT_LINE_HEIGHT
+			return [(p.w || 100) * scale, lines * lineHeight * scale]
+		}
+		case 'line': {
+			const points = Object.values(p.points ?? {}) as Array<{ x: number; y: number }>
+			if (points.length === 0) return [1, 1]
+			const xs = points.map((pt) => pt.x)
+			const ys = points.map((pt) => pt.y)
+			return [
+				Math.max(1, Math.max(...xs) - Math.min(...xs)),
+				Math.max(1, Math.max(...ys) - Math.min(...ys)),
+			]
+		}
+		default:
+			return [p.w || 100, p.h || 100]
+	}
+}
+
 /**
  * Convert a shape to an OCIF node (without `id`/`position`, which the caller
  * fills in). Text is returned separately: the caller stores it as a standard
@@ -1660,12 +1907,7 @@ function convertTldrawShapeToOcifNode(
 	assetsById: Map<string, any>,
 	ocifId: (tlId: string) => string
 ): { node: OcifNode; text?: string } | null {
-	let size: [number, number]
-	if (shape.type === 'draw' || shape.type === 'highlight') {
-		size = calculateDrawShapeSize(shape.props.segments)
-	} else {
-		size = [shape.props.w || 100, shape.props.h || 100]
-	}
+	const size = shapeSize(shape)
 
 	const data: OcifExtension[] = []
 	const node: OcifNode = { id: '', size, data }
@@ -1779,8 +2021,9 @@ function convertTldrawShapeToOcifNode(
 				type: '@tldraw/node/note',
 				color,
 				labelColor: convertTldrawColorToHex(shape.props.labelColor || shape.props.color),
-				fontSizePx:
-					shape.props.fontSizeAdjustment || convertTldrawSizeToPixels(shape.props.size) * 4,
+				// `fontSizeAdjustment` is tldraw's auto-fit multiplier, recomputed
+				// on load; the font size comes from `size`.
+				fontSizePx: convertTldrawSizeToPixels(shape.props.size) * 4,
 				fontFamily: convertTldrawFontToCSS(shape.props.font || 'draw'),
 				align: shape.props.align || 'middle',
 				verticalAlign: shape.props.verticalAlign || 'middle',
@@ -1855,7 +2098,14 @@ function convertTldrawShapeToOcifNode(
 				strokeWidth: convertTldrawSizeToPixels(shape.props.size),
 				path,
 				closed: false,
+			})
+			// What other apps see is the path; tldraw rebuilds the line (handles,
+			// spline) from this.
+			data.push({
+				type: '@tldraw/node/line',
 				spline: shape.props.spline || 'line',
+				dash: shape.props.dash || 'draw',
+				points: points.map((pt: any) => [pt.x, pt.y]),
 			})
 			break
 		}
@@ -1927,11 +2177,22 @@ async function convertTldrawAssetToOcifResource(
 			favicon: asset.props.favicon || '',
 		}
 
-		representations.push({
-			content: JSON.stringify(metadata),
-			mimeType: 'application/json',
-		})
+		const metadataRep = { content: JSON.stringify(metadata), mimeType: 'application/json' }
 
+		// Keep the original's other representations (fallbacks, extension
+		// data): only refresh the URL and the metadata.
+		if (original?.representations?.[sourceIndex]) {
+			const reps = original.representations
+			const rep = reps[sourceIndex]
+			delete rep.content
+			if (asset.props.src) rep.location = asset.props.src
+			const jsonIndex = reps.findIndex((r) => r?.mimeType === 'application/json')
+			if (jsonIndex >= 0) reps[jsonIndex] = { ...reps[jsonIndex], ...metadataRep }
+			else reps.push(metadataRep)
+			return { ...original, id }
+		}
+
+		representations.push(metadataRep)
 		return original ? { ...original, id, representations } : { id, representations }
 	}
 
@@ -1941,6 +2202,22 @@ async function convertTldrawAssetToOcifResource(
 // ---------------------------------------------------------------------------
 // Internal helpers – OCIF resource → tldraw asset
 // ---------------------------------------------------------------------------
+
+/** URLs tldraw can load as an asset `src`. Relative and `file:` URLs can't. */
+function isLoadableUrl(url: string): boolean {
+	return /^(https?:|data:|asset:)/i.test(url.trim())
+}
+
+/** A data: URL for inline resource content (base64, or text such as SVG). */
+function contentToDataUrl(content: string, mimeType: string): string | undefined {
+	const trimmed = content.trim()
+	if (!trimmed) return undefined
+	if (trimmed.startsWith('data:')) return trimmed
+	if (/^[A-Za-z0-9+/=\s]+$/.test(trimmed) && !/^(<|\{)/.test(trimmed)) {
+		return `data:${mimeType};base64,${trimmed.replace(/\s+/g, '')}`
+	}
+	return `data:${mimeType};charset=utf-8,${encodeURIComponent(content)}`
+}
 
 function convertOcifResourceToTldrawAsset(
 	resource: OcifResource
@@ -1959,29 +2236,6 @@ function convertOcifResourceToTldrawAsset(
 	let sourceIndex = -1
 
 	if (Array.isArray(resource.representations) && resource.representations.length > 0) {
-		// Per the OCIF spec, the first representation is the default and later
-		// ones are fallbacks — use the first usable one in order.
-		sourceIndex = resource.representations.findIndex((rep) => rep && (rep.content || rep.location))
-		const selectedRep = resource.representations[sourceIndex]
-
-		if (selectedRep) {
-			assetData = selectedRep.location || selectedRep.content
-			mimeType = selectedRep.mimeType
-
-			// A data: URI in `location` implicitly defines its own MIME type
-			if (!mimeType && selectedRep.location?.startsWith('data:')) {
-				mimeType = selectedRep.location.slice('data:'.length).split(/[;,]/)[0] || undefined
-			}
-		}
-
-		// Look for plain text fallback for altText
-		const textFallback = resource.representations.find(
-			(rep) => rep?.mimeType === 'text/plain' && rep.content
-		)
-		if (textFallback && textFallback.content) {
-			altText = textFallback.content
-		}
-
 		// Look for bookmark metadata (JSON representation)
 		const jsonRep = resource.representations.find(
 			(rep) => rep?.mimeType === 'application/json' && rep.content
@@ -1993,9 +2247,47 @@ function convertOcifResourceToTldrawAsset(
 				// Ignore parsing errors
 			}
 		}
-	} else if (typeof resource.data === 'string') {
+
+		// Per the OCIF spec, the first representation is the default and later
+		// ones are fallbacks — use the first one tldraw can show.
+		for (const [i, rep] of resource.representations.entries()) {
+			if (!isObject(rep)) continue
+			const location = typeof rep.location === 'string' ? rep.location : undefined
+			let repMime = typeof rep.mimeType === 'string' ? rep.mimeType : undefined
+			// A data: URI in `location` implicitly defines its own MIME type
+			if (!repMime && location?.startsWith('data:')) {
+				repMime = location.slice('data:'.length).split(/[;,]/)[0] || undefined
+			}
+			if (!repMime) continue
+			const isMedia = repMime.startsWith('image/') || repMime.startsWith('video/')
+			const isBookmark = repMime === 'text/html' && bookmarkMetadata
+			if (!isMedia && !isBookmark) continue
+			const src = location
+				? isLoadableUrl(location)
+					? location
+					: undefined
+				: typeof rep.content === 'string' && isMedia
+					? contentToDataUrl(rep.content, repMime)
+					: undefined
+			if (!src) continue
+			assetData = src
+			mimeType = repMime
+			sourceIndex = i
+			break
+		}
+
+		// Look for plain text fallback for altText
+		const textFallback = resource.representations.find(
+			(rep) => rep?.mimeType === 'text/plain' && rep.content
+		)
+		if (textFallback && textFallback.content) {
+			altText = textFallback.content
+		}
+	} else if (typeof resource.data === 'string' && typeof resource.mimeType === 'string') {
 		// Fallback to legacy format
-		assetData = resource.data
+		assetData = isLoadableUrl(resource.data)
+			? resource.data
+			: contentToDataUrl(resource.data, resource.mimeType)
 		mimeType = resource.mimeType
 	}
 
@@ -2101,7 +2393,7 @@ function geoLabelProps(
 ): Record<string, any> {
 	if (resourceText !== undefined) {
 		return {
-			richText: toRichText(resourceText),
+			richText: styledRichText(resourceText, textStyle),
 			labelColor: convertHexToTldrawColor(textStyle.color ?? '#000000'),
 			font: convertCSSFontToTldraw(textStyle.fontFamily ?? 'sans-serif'),
 			align: convertOcifTextAlignToTldraw(textStyle.align ?? 'left'),
@@ -2115,14 +2407,17 @@ function geoLabelProps(
 	}
 }
 
+const MIN_SIZE = 1
+
 function convertOcifNodeToTldrawShape(
 	node: OcifNode,
 	ctx: ImportContext
 ): { shape: any; consumed: Set<OcifExtension>; consumedResource: boolean } | null {
 	const x = num(node.position?.[0], 0)
 	const y = num(node.position?.[1], 0)
-	const w = num(node.size?.[0], 100)
-	const h = num(node.size?.[1], 100)
+	// tldraw sizes must be positive; a zero-width divider still draws.
+	const w = Math.max(MIN_SIZE, num(node.size?.[0], 100))
+	const h = Math.max(MIN_SIZE, num(node.size?.[1], 100))
 	const nodeData = node.data ?? []
 	const consumed = new Set<OcifExtension>()
 	let consumedResource = false
@@ -2187,7 +2482,7 @@ function convertOcifNodeToTldrawShape(
 		return result({
 			type: 'note',
 			props: {
-				richText: toRichText(text),
+				richText: styledRichText(text, resourceText !== undefined ? textStyle : {}),
 				color: convertHexToTldrawColor(note.color || '#000000'),
 				labelColor: convertHexToTldrawColor(note.labelColor || note.color || '#000000'),
 				size: convertPixelsToTldrawSize((note.fontSizePx || 16) / 4),
@@ -2196,8 +2491,9 @@ function convertOcifNodeToTldrawShape(
 				verticalAlign: note.verticalAlign || 'middle',
 				growY: note.growY || 0,
 				url: note.url || '',
-				// Let tldraw recompute the auto-fit font size from `size`.
-				fontSizeAdjustment: 0,
+				// tldraw's auto-fit multiplier on the font size; it shrinks it
+				// again if the text doesn't fit.
+				fontSizeAdjustment: 1,
 				scale,
 				textLastEditedBy: null,
 			},
@@ -2239,6 +2535,34 @@ function convertOcifNodeToTldrawShape(
 				scale,
 				scaleX: 1,
 				scaleY: 1,
+			},
+		})
+	}
+
+	const line = find('@tldraw/node/line')
+	if (line && Array.isArray(line.points) && line.points.length >= 2) {
+		consumed.add(line)
+		const path = find('@ocif/path')
+		if (path) consumed.add(path)
+		const coords = (line.points as unknown[]).filter(
+			(pt): pt is [number, number] =>
+				Array.isArray(pt) && typeof pt[0] === 'number' && typeof pt[1] === 'number'
+		)
+		const indices = getIndices(coords.length)
+		const points: Record<string, any> = {}
+		coords.forEach(([px, py], i) => {
+			const id = `p${i}`
+			points[id] = { id, index: indices[i], x: px, y: py }
+		})
+		return result({
+			type: 'line',
+			props: {
+				color: convertHexToTldrawColor(path ? shapeColor(path) : '#000000'),
+				dash: ['draw', 'solid', 'dashed', 'dotted'].includes(line.dash) ? line.dash : 'draw',
+				size: convertPixelsToTldrawSize(path?.strokeWidth ?? DEFAULT_STROKE_WIDTH),
+				spline: line.spline === 'cubic' ? 'cubic' : 'line',
+				points,
+				scale,
 			},
 		})
 	}
@@ -2285,7 +2609,7 @@ function convertOcifNodeToTldrawShape(
 						textAlign: convertOcifTextAlignToTldraw(textStyle.align || primary.textAlign || 'left'),
 						w: Math.max(w, 8),
 						autoSize: true,
-						richText: toRichText(primary.text || ''),
+						richText: styledRichText(primary.text || '', textStyle),
 						scale,
 					},
 				})
@@ -2322,24 +2646,28 @@ function convertOcifNodeToTldrawShape(
 			})
 		}
 
-		case '@ocif/path':
+		case '@ocif/path': {
 			consumed.add(primary)
+			// A path is closed by its own `Z` commands; `closed` is an older,
+			// non-standard flag.
+			const closed = primary.closed === true || /z/i.test(String(primary.path ?? ''))
 			return result({
 				type: 'draw',
 				props: {
 					segments: convertSvgPathToDrawSegments(primary.path || ''),
 					color: convertHexToTldrawColor(shapeColor(primary)),
-					fill: primary.closed ? convertHexToTldrawFill(primary.fillColor) : 'none',
+					fill: closed ? convertHexToTldrawFill(primary.fillColor) : 'none',
 					dash: 'draw',
 					size: convertPixelsToTldrawSize(primary.strokeWidth ?? DEFAULT_STROKE_WIDTH),
 					isComplete: true,
-					isClosed: primary.closed || false,
+					isClosed: closed,
 					isPen: false,
 					scale,
 					scaleX: 1,
 					scaleY: 1,
 				},
 			})
+		}
 
 		case '@ocif/arrow': {
 			const start = Array.isArray(primary.start) ? primary.start : [0, 0]
@@ -2363,7 +2691,7 @@ function convertOcifNodeToTldrawShape(
 					start: { x: num(start[0], 0), y: num(start[1], 0) },
 					end: { x: num(end[0], 0), y: num(end[1], 0) },
 					bend: 0,
-					richText: toRichText(label),
+					richText: styledRichText(label, resourceText !== undefined ? textStyle : {}),
 					labelPosition: primary.labelPosition ?? 0.5,
 					labelColor,
 					fill: 'none',
@@ -2392,7 +2720,7 @@ function convertOcifNodeToTldrawShape(
 				textAlign: convertOcifTextAlignToTldraw(textStyle.align ?? 'left'),
 				w: Math.max(w, 8),
 				autoSize,
-				richText: toRichText(resourceText),
+				richText: styledRichText(resourceText, textStyle),
 				scale,
 			},
 		})
@@ -2525,6 +2853,11 @@ function convertTldrawSizeToPixels(size: string): number {
 	return sizeMap[size] || 2
 }
 
+/** An arrow with a head only at its start terminal points from end to start. */
+function isReversedArrow(props: any): boolean {
+	return (props?.arrowheadStart ?? 'none') !== 'none' && (props?.arrowheadEnd ?? 'none') === 'none'
+}
+
 /** The spec's marker enum is `none` | `arrowhead`; every tldraw arrowhead is an arrowhead. */
 function convertTldrawArrowheadToOcif(arrowhead: string): 'none' | 'arrowhead' {
 	return !arrowhead || arrowhead === 'none' ? 'none' : 'arrowhead'
@@ -2636,87 +2969,214 @@ function round2(n: number): number {
 	return Math.round(n * 100) / 100
 }
 
+/** A short fingerprint of a draw shape's segments, to tell whether it was edited. */
+function segmentsKey(segments: unknown): string {
+	const text = JSON.stringify(segments ?? null)
+	let hash = 5381
+	for (let i = 0; i < text.length; i++) hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0
+	return `${text.length}:${(hash >>> 0).toString(36)}`
+}
+
+/** Points sampled along each curve or arc segment of an imported path. */
+const CURVE_SAMPLES = 16
+
 /**
- * Parse an SVG path string into subpaths of absolute points. Supports the
- * common command set; curve commands contribute their endpoints.
+ * Parse an SVG path string into subpaths of absolute points. Curves (C, S, Q,
+ * T) and elliptical arcs (A) are sampled, since tldraw draw shapes are
+ * polylines.
  */
 function parseSvgPathToSubpaths(svgPath: string): Array<Array<{ x: number; y: number }>> {
 	const subpaths: Array<Array<{ x: number; y: number }>> = []
 	let current: Array<{ x: number; y: number }> = []
 	let cx = 0
 	let cy = 0
+	let startX = 0
+	let startY = 0
+	// Last control point, for the reflected control point of S and T.
+	let lastCubic: [number, number] | null = null
+	let lastQuad: [number, number] | null = null
+
+	const push = (x: number, y: number) => current.push({ x, y })
+	const cubic = (x1: number, y1: number, x2: number, y2: number, x: number, y: number) => {
+		for (let k = 1; k <= CURVE_SAMPLES; k++) {
+			const t = k / CURVE_SAMPLES
+			const u = 1 - t
+			push(
+				u * u * u * cx + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x,
+				u * u * u * cy + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y
+			)
+		}
+	}
+	const quad = (x1: number, y1: number, x: number, y: number) => {
+		for (let k = 1; k <= CURVE_SAMPLES; k++) {
+			const t = k / CURVE_SAMPLES
+			const u = 1 - t
+			push(u * u * cx + 2 * u * t * x1 + t * t * x, u * u * cy + 2 * u * t * y1 + t * t * y)
+		}
+	}
+	// SVG arc implementation notes, F.6.5: endpoint to center parameterization.
+	const arc = (
+		rxIn: number,
+		ryIn: number,
+		angleDeg: number,
+		largeArc: boolean,
+		sweep: boolean,
+		x: number,
+		y: number
+	) => {
+		let rx = Math.abs(rxIn)
+		let ry = Math.abs(ryIn)
+		if (rx === 0 || ry === 0 || (x === cx && y === cy)) {
+			push(x, y)
+			return
+		}
+		const phi = (angleDeg * Math.PI) / 180
+		const cos = Math.cos(phi)
+		const sin = Math.sin(phi)
+		const dx = (cx - x) / 2
+		const dy = (cy - y) / 2
+		const x1p = cos * dx + sin * dy
+		const y1p = -sin * dx + cos * dy
+		const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+		if (lambda > 1) {
+			rx *= Math.sqrt(lambda)
+			ry *= Math.sqrt(lambda)
+		}
+		const num_ = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+		const den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+		const coef = (largeArc === sweep ? -1 : 1) * Math.sqrt(Math.max(0, num_ / den))
+		const cxp = (coef * rx * y1p) / ry
+		const cyp = (-coef * ry * x1p) / rx
+		const centerX = cos * cxp - sin * cyp + (cx + x) / 2
+		const centerY = sin * cxp + cos * cyp + (cy + y) / 2
+		const angle = (ux: number, uy: number, vx: number, vy: number) =>
+			Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+		const theta1 = angle(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+		let delta = angle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+		if (!sweep && delta > 0) delta -= 2 * Math.PI
+		if (sweep && delta < 0) delta += 2 * Math.PI
+		for (let k = 1; k <= CURVE_SAMPLES; k++) {
+			const th = theta1 + (delta * k) / CURVE_SAMPLES
+			if (k === CURVE_SAMPLES) {
+				push(x, y)
+			} else {
+				push(
+					centerX + rx * Math.cos(th) * cos - ry * Math.sin(th) * sin,
+					centerY + rx * Math.cos(th) * sin + ry * Math.sin(th) * cos
+				)
+			}
+		}
+	}
 
 	const commandRe = /([MmLlHhVvCcSsQqTtAaZz])([^MmLlHhVvCcSsQqTtAaZz]*)/g
 	let match: RegExpExecArray | null
 	while ((match = commandRe.exec(svgPath)) !== null) {
 		const command = match[1]
-		const args = (match[2].trim().match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi) ?? []).map(Number)
-		const isRelative = command === command.toLowerCase()
+		const upper = command.toUpperCase()
+		const args = (match[2].trim().match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []).map(Number)
+		const rel = command !== upper
+		const ax = (v: number) => (rel ? cx + v : v)
+		const ay = (v: number) => (rel ? cy + v : v)
+		let nextCubic: [number, number] | null = null
+		let nextQuad: [number, number] | null = null
 
-		const push = () => current.push({ x: cx, y: cy })
-
-		switch (command.toUpperCase()) {
+		switch (upper) {
 			case 'M': {
 				if (current.length > 0) subpaths.push(current)
 				current = []
 				for (let i = 0; i + 1 < args.length; i += 2) {
-					cx = isRelative ? cx + args[i] : args[i]
-					cy = isRelative ? cy + args[i + 1] : args[i + 1]
-					push()
+					cx = ax(args[i])
+					cy = ay(args[i + 1])
+					if (i === 0) {
+						startX = cx
+						startY = cy
+					}
+					push(cx, cy)
 				}
 				break
 			}
-			case 'L':
-			case 'T': {
+			case 'L': {
 				for (let i = 0; i + 1 < args.length; i += 2) {
-					cx = isRelative ? cx + args[i] : args[i]
-					cy = isRelative ? cy + args[i + 1] : args[i + 1]
-					push()
+					cx = ax(args[i])
+					cy = ay(args[i + 1])
+					push(cx, cy)
 				}
 				break
 			}
 			case 'H': {
 				for (const arg of args) {
-					cx = isRelative ? cx + arg : arg
-					push()
+					cx = rel ? cx + arg : arg
+					push(cx, cy)
 				}
 				break
 			}
 			case 'V': {
 				for (const arg of args) {
-					cy = isRelative ? cy + arg : arg
-					push()
+					cy = rel ? cy + arg : arg
+					push(cx, cy)
 				}
 				break
 			}
 			case 'C': {
 				for (let i = 0; i + 5 < args.length; i += 6) {
-					cx = isRelative ? cx + args[i + 4] : args[i + 4]
-					cy = isRelative ? cy + args[i + 5] : args[i + 5]
-					push()
+					const [x1, y1, x2, y2, x, y] = [
+						ax(args[i]), ay(args[i + 1]), ax(args[i + 2]), ay(args[i + 3]), ax(args[i + 4]), ay(args[i + 5]),
+					]
+					cubic(x1, y1, x2, y2, x, y)
+					;[cx, cy] = [x, y]
+					nextCubic = [x2, y2]
 				}
 				break
 			}
-			case 'S':
+			case 'S': {
+				let prev: [number, number] | null = lastCubic
+				for (let i = 0; i + 3 < args.length; i += 4) {
+					const [x1, y1]: [number, number] = prev ? [2 * cx - prev[0], 2 * cy - prev[1]] : [cx, cy]
+					const [x2, y2, x, y] = [ax(args[i]), ay(args[i + 1]), ax(args[i + 2]), ay(args[i + 3])]
+					cubic(x1, y1, x2, y2, x, y)
+					;[cx, cy] = [x, y]
+					prev = nextCubic = [x2, y2]
+				}
+				break
+			}
 			case 'Q': {
 				for (let i = 0; i + 3 < args.length; i += 4) {
-					cx = isRelative ? cx + args[i + 2] : args[i + 2]
-					cy = isRelative ? cy + args[i + 3] : args[i + 3]
-					push()
+					const [x1, y1, x, y] = [ax(args[i]), ay(args[i + 1]), ax(args[i + 2]), ay(args[i + 3])]
+					quad(x1, y1, x, y)
+					;[cx, cy] = [x, y]
+					nextQuad = [x1, y1]
+				}
+				break
+			}
+			case 'T': {
+				let prev: [number, number] | null = lastQuad
+				for (let i = 0; i + 1 < args.length; i += 2) {
+					const control: [number, number] = prev ? [2 * cx - prev[0], 2 * cy - prev[1]] : [cx, cy]
+					const [x, y] = [ax(args[i]), ay(args[i + 1])]
+					quad(control[0], control[1], x, y)
+					;[cx, cy] = [x, y]
+					prev = nextQuad = control
 				}
 				break
 			}
 			case 'A': {
 				for (let i = 0; i + 6 < args.length; i += 7) {
-					cx = isRelative ? cx + args[i + 5] : args[i + 5]
-					cy = isRelative ? cy + args[i + 6] : args[i + 6]
-					push()
+					const [x, y] = [ax(args[i + 5]), ay(args[i + 6])]
+					arc(args[i], args[i + 1], args[i + 2], args[i + 3] !== 0, args[i + 4] !== 0, x, y)
+					;[cx, cy] = [x, y]
 				}
 				break
 			}
-			case 'Z':
+			case 'Z': {
+				// The closing segment back to the subpath's start.
+				const last = current[current.length - 1]
+				if (last && (last.x !== startX || last.y !== startY)) push(startX, startY)
+				;[cx, cy] = [startX, startY]
 				break
+			}
 		}
+		lastCubic = nextCubic
+		lastQuad = nextQuad
 	}
 	if (current.length > 0) subpaths.push(current)
 
@@ -2812,6 +3272,22 @@ function getTldrawSchemas(): OcifSchema[] {
 					description: { type: 'string' },
 					favicon: { type: 'string' },
 					image: { type: 'string' },
+				},
+			},
+		},
+		{
+			name: '@tldraw/node/line',
+			uri: 'https://tldraw.com/schemas/line-node.json',
+			schema: {
+				type: 'object',
+				properties: {
+					type: { const: '@tldraw/node/line' },
+					spline: { enum: ['line', 'cubic'] },
+					dash: { type: 'string' },
+					points: {
+						type: 'array',
+						items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
+					},
 				},
 			},
 		},

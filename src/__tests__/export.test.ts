@@ -165,7 +165,8 @@ describe('Export (tldraw → OCIF)', () => {
 			})
 
 			const pathData = out.nodes![0].data!.find((d) => d.type === '@ocif/path')!
-			expect(pathData.path).toBe('M0,0L50,25L100,0')
+			// The drawing wasn't edited, so the original path text comes back.
+			expect(pathData.path).toBe('M0,0 L50,25 L100,0')
 			// Size derives from the actual stroke bounds, not a 100×100 fallback
 			expect(out.nodes![0].size).toEqual([100, 25])
 		})
