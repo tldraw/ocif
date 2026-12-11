@@ -101,18 +101,19 @@ OcifFileParseError
 
 ### Structural extensions
 
-- `@ocif/edge` — `directed: false` imports as an arrow without arrowheads. `rel` and the other edge properties survive a round trip.
+- `@ocif/edge` — `directed: false` imports as an arrow without arrowheads. `rel` and the other edge properties survive a round trip, as do edge ends tldraw can't bind (nodes it doesn't render, such as ports).
 - `@ocif/group` — grouping nodes together, including nested groups; `cascadeDelete` is kept.
 - `@ocif/hyperedge` — drawn as arrows (every `in` endpoint to every `out` endpoint, and a chain through undirected ones; a missing `direction` means `undir`). The hyperedge itself is exported unchanged, without the drawn arrows. Deleting all of its arrows deletes it.
 - `@ocif/inherit` — properties a node leaves undefined are taken from its source node (honouring `include` / `exclude`).
-- Node `parent` property: positions are local to the parent. Frames and other rendered parents become tldraw parents. Nodes that render nothing, such as transform-only nodes and the root node, offset their children and are kept for export.
+- Node `parent` property (including an inherited one): positions are local to the parent. Frames and other rendered parents become tldraw parents. Nodes that render nothing, such as transform-only nodes and the root node, transform their children and are kept for export.
 - `rootNode` — the root node is not rendered (per the spec) and is kept on export.
 
 ### Layout
 
 - Node `rotation` property — degrees per the spec, converted to/from tldraw's radians
-- Node `scale` property — tldraw applies the first component; non-uniform scales are written back unchanged if not edited
-- `@ocif/global-positions` — recomputed on export, since nodes may have moved
+- Node `scale` property — scales the node's local coordinate system, so it renders at `size × scale` and its children are scaled too (tldraw doesn't scale a parent's children, so this is applied on import and undone on export). Non-uniform scales are supported for sizes; text and stroke widths use the x component.
+- Parents tldraw doesn't render apply their full transform (position, rotation, scale) to their children.
+- `@ocif/global-positions` — recomputed on export through all parent transforms, since nodes may have moved
 
 ### Resources
 
@@ -128,7 +129,7 @@ OCIF requires apps to keep content they don't support. These all survive an impo
 - canvas-level extensions (e.g. `@ocif/canvas-viewport`)
 - `schemas` entries for custom extensions that are still used
 
-IDs are kept: tldraw's `shape:` / `asset:` prefixes are not written to OCIF files. References to deleted nodes are removed on export, so deleted members leave their group and edges to deleted nodes are dropped.
+IDs are kept: tldraw's `shape:` / `asset:` prefixes are not written to OCIF files, and IDs that already had such a prefix (files from older versions of this plugin) come back unchanged. References to deleted nodes are removed on export, so deleted members leave their group and edges to deleted nodes are dropped.
 
 Built-in `@ocif/*` extensions get no `schemas` entry (the spec maps them automatically). Older pre-v0.7 type names such as `@ocif/node/rect` are accepted on import.
 
@@ -139,7 +140,7 @@ These are kept unchanged on export, but tldraw doesn't act on them:
 - `@ocif/ports` anchor points (arrow bindings use center anchors)
 - `@ocif/page`, `@ocif/anchored-node`, `@ocif/theme-define` / `@ocif/theme-use`
 - `@ocif/canvas-viewport` (not applied to the camera)
-- `rotationAxis`, and rotation and scale of parents that tldraw doesn't render
+- `rotationAxis` (3D rotation), and the skew that results from a non-uniform scale combined with a rotation
 
 ### tldraw-specific extensions
 

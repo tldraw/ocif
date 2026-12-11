@@ -580,6 +580,161 @@ describe('Spec conformance (OCIF v0.7.0)', () => {
 		})
 	})
 
+	describe('Transforms (spec: Layout Properties)', () => {
+		it("applies a node's own scale to its size, and restores it on export", async () => {
+			const source = { ocif: V, nodes: [rect('n', 0, { size: [50, 30], scale: 2 })] }
+			const s = shape(importRecords(source), 'n')
+			expect([s.props.w, s.props.h, s.props.scale]).toEqual([100, 60, 2])
+			const n = node(await roundTrip(source), 'n')
+			expect(n.size).toEqual([50, 30])
+			expect(n.scale).toBe(2)
+		})
+
+		it('applies the full transform of parents tldraw does not render', async () => {
+			const source = {
+				ocif: V,
+				nodes: [
+					{ id: 'hidden', position: [100, 200], scale: 2 },
+					rect('child', 0, { position: [10, 20], parent: 'hidden' }),
+				],
+			}
+			const child = shape(importRecords(source), 'child')
+			expect([child.x, child.y]).toEqual([120, 240])
+			expect([child.props.w, child.props.h]).toEqual([100, 100])
+
+			const n = node(await roundTrip(source), 'child')
+			expect(n).toMatchObject({ parent: 'hidden', position: [10, 20], size: [50, 50] })
+			expect(n.scale).toBeUndefined()
+		})
+
+		it('rotates children of rotated hidden parents', () => {
+			const child = shape(
+				importRecords({
+					ocif: V,
+					nodes: [
+						{ id: 'hidden', position: [100, 200], rotation: 90 },
+						rect('child', 0, { position: [10, 0], parent: 'hidden' }),
+					],
+				}),
+				'child'
+			)
+			expect(child.x).toBeCloseTo(100)
+			expect(child.y).toBeCloseTo(210)
+			expect(child.rotation).toBeCloseTo(Math.PI / 2)
+		})
+
+		it("applies a rendered parent's scale to its children (tldraw does not)", async () => {
+			const source = {
+				ocif: V,
+				nodes: [
+					rect('parent', 0, { position: [100, 100], scale: 2 }),
+					rect('child', 0, { position: [10, 10], parent: 'parent' }),
+				],
+			}
+			const records = importRecords(source)
+			const child = shape(records, 'child')
+			expect(child.parentId).toBe('shape:parent')
+			expect([child.x, child.y, child.props.w]).toEqual([20, 20, 100])
+			const n = node(await exportRecords(records), 'child')
+			expect(n).toMatchObject({ parent: 'parent', position: [10, 10], size: [50, 50] })
+		})
+
+		it('uses an inherited parent', () => {
+			const records = importRecords({
+				ocif: V,
+				nodes: [
+					rect('p', 0, { position: [100, 200] }),
+					rect('source', 0, { position: [10, 20], parent: 'p' }),
+					{ id: 'copy', data: [{ type: '@ocif/inherit', inheritFrom: 'source' }] },
+				],
+			})
+			const copy = shape(records, 'copy')
+			expect(copy.parentId).toBe('shape:p')
+			expect([copy.x, copy.y]).toEqual([10, 20])
+		})
+
+		it('computes global positions through rotated and scaled parents', async () => {
+			const records = importRecords({
+				ocif: V,
+				nodes: [
+					{ id: 'hidden', position: [100, 200], scale: 2 },
+					rect('frame', 0, {
+						position: [0, 0],
+						size: [300, 300],
+						rotation: 90,
+						parent: 'hidden',
+						data: [{ type: '@ocif/rect', isFrame: true }],
+					}),
+					rect('child', 0, {
+						position: [10, 0],
+						parent: 'frame',
+						data: [
+							{ type: '@ocif/rect' },
+							{ type: '@ocif/global-positions', globalPosition: [0, 0], globalSize: [0, 0], globalRotation: 0 },
+						],
+					}),
+				],
+			})
+			const out = await exportRecords(records)
+			const gp = ext(node(out, 'child'), '@ocif/global-positions')!
+			// hidden: translate (100,200), scale 2; frame: rotate 90°; child at (10,0)
+			expect(gp.globalPosition[0]).toBeCloseTo(100)
+			expect(gp.globalPosition[1]).toBeCloseTo(220)
+			expect(gp.globalSize).toEqual([100, 100])
+			expect(gp.globalRotation).toBeCloseTo(90)
+			// …and the local values survive.
+			expect(node(out, 'child')).toMatchObject({ parent: 'frame', position: [10, 0], size: [50, 50] })
+		})
+	})
+
+	describe('References tldraw cannot bind', () => {
+		it('keeps the edge of a visual arrow whose end is a node tldraw does not render', async () => {
+			const out = await roundTrip({
+				ocif: V,
+				nodes: [
+					rect('a', 0),
+					{ id: 'port', position: [300, 25] },
+					{
+						id: 'arr',
+						position: [50, 25],
+						data: [
+							{ type: '@ocif/arrow', start: [0, 0], end: [250, 0], endMarker: 'arrowhead' },
+							{ type: '@ocif/edge', start: 'a', end: 'port', rel: 'feeds' },
+						],
+					},
+				],
+			})
+			expect(ext(node(out, 'arr'), '@ocif/edge')).toEqual({
+				type: '@ocif/edge',
+				start: 'a',
+				end: 'port',
+				rel: 'feeds',
+			})
+		})
+
+		it('keeps IDs that already carry a shape:/asset: prefix, so references still match', async () => {
+			// Files written by earlier versions of this plugin used prefixed IDs.
+			const source = {
+				ocif: V,
+				nodes: [
+					rect('shape:a', 0),
+					{ id: 'shape:port', position: [300, 0] },
+					{ id: 'shape:e', data: [{ type: '@ocif/edge', start: 'shape:port', end: 'shape:a' }] },
+					{ id: 'shape:img', position: [0, 100], size: [10, 10], resource: 'asset:pic' },
+				],
+				resources: [
+					{ id: 'asset:pic', representations: [{ mimeType: 'image/png', location: 'https://example.com/a.png' }] },
+				],
+			}
+			const out = await roundTrip(source)
+			expect(out.nodes!.map((n) => n.id).sort()).toEqual(['shape:a', 'shape:e', 'shape:img', 'shape:port'])
+			expect(ext(node(out, 'shape:e'), '@ocif/edge')).toMatchObject({ start: 'shape:port', end: 'shape:a' })
+			expect(node(out, 'shape:img').resource).toBe('asset:pic')
+			expect(out.resources!.map((r) => r.id)).toEqual(['asset:pic'])
+			expect(schemaErrors(out)).toEqual([])
+		})
+	})
+
 	describe('Stability', () => {
 		it('exports the same file after a second import/export cycle', async () => {
 			const mixed = {

@@ -322,6 +322,115 @@ function resolveInheritance(
 }
 
 // ---------------------------------------------------------------------------
+// 2D transforms (spec: Layout Properties — M = T * R * S)
+// ---------------------------------------------------------------------------
+
+/** A node's local coordinate system in its parent's: translate, rotate (radians), scale. */
+interface Transform2D {
+	x: number
+	y: number
+	rotation: number
+	sx: number
+	sy: number
+}
+
+const IDENTITY: Transform2D = { x: 0, y: 0, rotation: 0, sx: 1, sy: 1 }
+
+function isIdentity(t: Transform2D): boolean {
+	return t.x === 0 && t.y === 0 && t.rotation === 0 && t.sx === 1 && t.sy === 1
+}
+
+/** Map a point from a coordinate system into its parent's. */
+function applyTransform(t: Transform2D, px: number, py: number): [number, number] {
+	const ux = px * t.sx
+	const uy = py * t.sy
+	const c = Math.cos(t.rotation)
+	const s = Math.sin(t.rotation)
+	return [t.x + ux * c - uy * s, t.y + ux * s + uy * c]
+}
+
+/** Inverse of {@link applyTransform}. */
+function invertTransform(t: Transform2D, gx: number, gy: number): [number, number] {
+	const dx = gx - t.x
+	const dy = gy - t.y
+	const c = Math.cos(-t.rotation)
+	const s = Math.sin(-t.rotation)
+	return [(dx * c - dy * s) / t.sx, (dx * s + dy * c) / t.sy]
+}
+
+/** `outer ∘ inner`. Exact unless a non-uniform scale meets a rotation (a skew). */
+function composeTransform(outer: Transform2D, inner: Transform2D): Transform2D {
+	const [x, y] = applyTransform(outer, inner.x, inner.y)
+	return {
+		x,
+		y,
+		rotation: outer.rotation + inner.rotation,
+		sx: outer.sx * inner.sx,
+		sy: outer.sy * inner.sy,
+	}
+}
+
+/** A node's `scale` as [sx, sy] (a number is uniform; 3D scales drop z). */
+function nodeScale(scale: unknown): [number, number] {
+	const valid = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v > 0
+	if (valid(scale)) return [scale as number, scale as number]
+	if (Array.isArray(scale) && valid(scale[0])) return [scale[0], valid(scale[1]) ? scale[1] : scale[0]]
+	return [1, 1]
+}
+
+function nodeTransform(node: OcifNode): Transform2D {
+	const [sx, sy] = nodeScale(node.scale)
+	return {
+		x: num(node.position?.[0], 0),
+		y: num(node.position?.[1], 0),
+		rotation: degreesToRadians(num(node.rotation, 0)),
+		sx,
+		sy,
+	}
+}
+
+/**
+ * Scale a tldraw shape in place. Shapes differ: geo/image/frame/… store their
+ * rendered `w`/`h` (and `scale` only thickens strokes and text), while text,
+ * notes and freehand strokes are multiplied by `scale` as a whole.
+ */
+function scaleShape(shape: any, sx: number, sy: number) {
+	if (sx === 1 && sy === 1) return
+	const p = shape.props
+	const scaleProp = () => {
+		if (typeof p.scale === 'number') p.scale *= sx
+	}
+	switch (shape.type) {
+		case 'text':
+		case 'note':
+			scaleProp()
+			break
+		case 'draw':
+		case 'highlight':
+			scaleProp()
+			if (sy !== sx && typeof p.scaleY === 'number') p.scaleY *= sy / sx
+			break
+		case 'arrow':
+			p.start = { x: p.start.x * sx, y: p.start.y * sy }
+			p.end = { x: p.end.x * sx, y: p.end.y * sy }
+			scaleProp()
+			break
+		case 'line':
+			for (const point of Object.values(p.points ?? {}) as any[]) {
+				point.x *= sx
+				point.y *= sy
+			}
+			scaleProp()
+			break
+		default:
+			if (typeof p.w === 'number') p.w *= sx
+			if (typeof p.h === 'number') p.h *= sy
+			if (typeof p.growY === 'number') p.growY *= sy
+			scaleProp()
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Serialize (tldraw → OCIF)
 // ---------------------------------------------------------------------------
 
@@ -413,10 +522,16 @@ export async function serializeTldrawRecordsToOcif(
 		const children = childrenByParent.get(parentId)
 		if (!children) return
 		for (const shape of children.slice().sort(sortByIndex)) {
+			// tldraw children are in their parent's (rotated) coordinate system.
+			const [pageX, pageY] = applyTransform(
+				{ x: originX, y: originY, rotation, sx: 1, sy: 1 },
+				shape.x,
+				shape.y
+			)
 			const entry: OrderedShape = {
 				shape,
-				pageX: originX + shape.x,
-				pageY: originY + shape.y,
+				pageX,
+				pageY,
 				pageRotation: rotation + (shape.rotation || 0),
 				anchorId,
 				localX: accX + shape.x,
@@ -444,7 +559,9 @@ export async function serializeTldrawRecordsToOcif(
 
 	// --- IDs ---------------------------------------------------------------
 	// Exported IDs are the record IDs without tldraw's `shape:`/`asset:`
-	// prefix, so OCIF IDs survive an import/export round trip unchanged.
+	// prefix, so OCIF IDs survive an import/export round trip unchanged. An
+	// imported ID that already had the prefix (files from older versions of
+	// this plugin) is kept as is, so references to it in preserved data match.
 	const usedIds = new Set<string>([
 		...passthroughNodes.map((n) => n.id),
 		...passthroughResources.map((r) => r.id),
@@ -456,13 +573,17 @@ export async function serializeTldrawRecordsToOcif(
 		usedIds.add(id)
 		return id
 	}
-	const assignId = (tlId: string, prefix: string) => {
+	const assignId = (record: any, prefix: string) => {
+		const tlId: string = record.id
+		const imported = record.meta?.ocifId
 		const stripped = tlId.startsWith(prefix) ? tlId.slice(prefix.length) : tlId
-		idMap.set(tlId, uniqueId(stripped && !stripped.startsWith('#') ? stripped : tlId))
+		const candidate =
+			typeof imported === 'string' ? imported : stripped && !stripped.startsWith('#') ? stripped : tlId
+		idMap.set(tlId, uniqueId(candidate))
 	}
 	const exportedShapes = ordered.filter(({ shape }) => !shape.meta?.ocifDerivedFrom)
-	for (const { shape } of exportedShapes) assignId(shape.id, 'shape:')
-	for (const asset of assetsById.values()) assignId(asset.id, 'asset:')
+	for (const { shape } of exportedShapes) assignId(shape, 'shape:')
+	for (const asset of assetsById.values()) assignId(asset, 'asset:')
 	const ocifId = (tlId: string) => idMap.get(tlId) ?? tlId
 
 	// Collect arrow bindings per arrow shape, keeping which terminal each
@@ -503,6 +624,21 @@ export async function serializeTldrawRecordsToOcif(
 		const id = ocifId(shape.id)
 		let node: OcifNode
 
+		// The OCIF parent's coordinate system relative to the shape's tldraw
+		// anchor, recorded on import: scales tldraw doesn't apply to children,
+		// and parents it doesn't render. Ignored once the shape is reparented.
+		const recorded = isObject(meta.ocifParentTransform) ? meta.ocifParentTransform : null
+		const parentTransform: Transform2D =
+			recorded && (recorded.anchor ?? null) === entry.anchorId && isObject(recorded.t)
+				? (recorded.t as Transform2D)
+				: IDENTITY
+		const hiddenParent: string | undefined =
+			parentTransform !== IDENTITY &&
+			typeof recorded!.parent === 'string' &&
+			passthroughNodeIds.has(recorded!.parent)
+				? recorded!.parent
+				: undefined
+
 		if (shape.type === 'group') {
 			const members = (childrenByParent.get(shape.id) ?? [])
 				.filter((s) => !s.meta?.ocifDerivedFrom)
@@ -524,11 +660,28 @@ export async function serializeTldrawRecordsToOcif(
 				],
 			}
 		} else {
-			const converted = convertTldrawShapeToOcifNode(shape, assetsById, ocifId)
+			// Own scale: the part of the shape's size its OCIF parents don't explain.
+			const [origSx, origSy] = nodeScale(meta.ocifScale)
+			const ownSx =
+				typeof shape.props.scale === 'number' ? shape.props.scale / parentTransform.sx : origSx
+			const sameAsImported = Math.abs(ownSx - origSx) < 1e-9
+			const ownSy = sameAsImported ? origSy : ownSx
+			// Convert an unscaled copy: OCIF sizes are in the node's local units.
+			const local = jsonClone(shape)
+			scaleShape(local, 1 / (ownSx * parentTransform.sx), 1 / (ownSy * parentTransform.sy))
+			const converted = convertTldrawShapeToOcifNode(local, assetsById, ocifId)
 			if (!converted) continue
 			node = converted.node
 			node.id = id
-			node.position = [entry.localX, entry.localY]
+			delete node.scale
+			if (ownSx !== 1 || ownSy !== 1) {
+				node.scale =
+					sameAsImported && meta.ocifScale !== undefined
+						? meta.ocifScale
+						: ownSx === ownSy
+							? ownSx
+							: [ownSx, ownSy]
+			}
 			if (converted.text !== undefined) node.resource = textResourceFor(shape, id, converted.text)
 			if (meta.ocifUnknownPrimary) {
 				// This shape was only ever a placeholder — restore the original
@@ -537,12 +690,16 @@ export async function serializeTldrawRecordsToOcif(
 			}
 
 			// One edge extension per arrow, with start/end pointing at the nodes
-			// bound at the arrow's start/end terminals.
-			const terminals = arrowTerminals.get(shape.id)
-			if (shape.type === 'arrow' && terminals && (terminals.start || terminals.end)) {
+			// bound at the arrow's start/end terminals — or, for ends tldraw
+			// couldn't bind (nodes it doesn't render), the original targets.
+			const terminals = arrowTerminals.get(shape.id) ?? {}
+			const unbound = isObject(meta.ocifEdgeUnbound) ? meta.ocifEdgeUnbound : {}
+			const edgeStart = terminals.start ? ocifId(terminals.start) : unbound.start
+			const edgeEnd = terminals.end ? ocifId(terminals.end) : unbound.end
+			if (shape.type === 'arrow' && (edgeStart || edgeEnd)) {
 				const edge: OcifExtension = { type: '@ocif/edge' }
-				if (terminals.start) edge.start = ocifId(terminals.start)
-				if (terminals.end) edge.end = ocifId(terminals.end)
+				if (edgeStart) edge.start = edgeStart
+				if (edgeEnd) edge.end = edgeEnd
 				if (isObject(meta.ocifEdge)) {
 					Object.assign(edge, omitKeys(meta.ocifEdge, ['type', 'start', 'end']))
 				} else if (shape.props.arrowheadStart === 'none' && shape.props.arrowheadEnd === 'none') {
@@ -553,7 +710,9 @@ export async function serializeTldrawRecordsToOcif(
 			}
 		}
 
-		node.rotation = radiansToDegrees(shape.rotation || 0)
+		const [localX, localY] = invertTransform(parentTransform, entry.localX, entry.localY)
+		node.position = [localX, localY]
+		node.rotation = radiansToDegrees((shape.rotation || 0) - parentTransform.rotation)
 
 		// Re-emit extensions we don't understand, unchanged (OCIF requires
 		// unknown extensions to survive the round trip). Cached global
@@ -561,10 +720,12 @@ export async function serializeTldrawRecordsToOcif(
 		if (Array.isArray(meta.ocifExtensions)) {
 			for (const ext of meta.ocifExtensions) {
 				if (ext?.type === '@ocif/global-positions') {
+					const [sx, sy] = nodeScale(node.scale)
+					const [w, h] = node.size ?? [100, 100]
 					node.data!.push({
 						...ext,
 						globalPosition: [entry.pageX, entry.pageY],
-						globalSize: node.size ?? [100, 100],
+						globalSize: [w * sx * parentTransform.sx, h * sy * parentTransform.sy],
 						globalRotation: radiansToDegrees(entry.pageRotation) % 360,
 					})
 				} else {
@@ -574,24 +735,11 @@ export async function serializeTldrawRecordsToOcif(
 		}
 
 		if (entry.anchorId) node.parent = ocifId(entry.anchorId)
-		// The shape's OCIF parent was a node tldraw does not render (a
-		// transform-only node or the root): restore it and the local position.
-		if (typeof meta.ocifParent === 'string' && passthroughNodeIds.has(meta.ocifParent)) {
-			const [ox, oy] = Array.isArray(meta.ocifParentOffset) ? meta.ocifParentOffset : [0, 0]
-			node.parent = meta.ocifParent
-			node.position = [node.position![0] - ox, node.position![1] - oy]
-		}
+		if (hiddenParent) node.parent = hiddenParent
 		if (typeof meta.ocifZ === 'number') {
 			node.position = [node.position![0], node.position![1], meta.ocifZ]
 		}
 
-		// Non-uniform scale: tldraw only models the first component.
-		if (
-			Array.isArray(meta.ocifScale) &&
-			meta.ocifScale[0] === (typeof node.scale === 'number' ? node.scale : 1)
-		) {
-			node.scale = meta.ocifScale
-		}
 		if (!node.resource && typeof meta.ocifResourceRef === 'string') {
 			node.resource = meta.ocifResourceRef
 		}
@@ -847,6 +995,11 @@ export function parseOcifFile({
 		const shapeByNodeId = new Map<string, any>()
 		const shapeByTlId = new Map<string, any>()
 		const addShape = (nodeId: string, shape: any) => {
+			// An ID that already had tldraw's prefix (older exports of this
+			// plugin) is written back unchanged, so references to it still match.
+			if (nodeById.has(nodeId) && nodeId.startsWith('shape:')) {
+				shape.meta = { ...shape.meta, ocifId: nodeId }
+			}
 			records.push(shape)
 			shapeByNodeId.set(nodeId, shape)
 			shapeByTlId.set(shape.id, shape)
@@ -854,6 +1007,9 @@ export function parseOcifFile({
 		const groupNodes: OcifNode[] = []
 		const edgeOnlyNodes: OcifNode[] = []
 		const pendingRelations: Array<{ node: OcifNode; shape: any | null }> = []
+		// Nodes with `@ocif/inherit` resolved: what is actually drawn.
+		const effectiveById = new Map<string, OcifNode>()
+		const effectiveOf = (id: string) => effectiveById.get(id) ?? nodeById.get(id)
 
 		for (const node of nodes) {
 			if (node.id === rootId) {
@@ -861,6 +1017,7 @@ export function parseOcifFile({
 				continue
 			}
 			const effective = resolveInheritance(node, nodeById, rootId)
+			effectiveById.set(node.id, effective)
 			const effectiveData = effective.data ?? []
 			const hasVisual = effectiveData.some((d) => !STRUCTURAL_TYPES.has(d.type))
 
@@ -897,7 +1054,7 @@ export function parseOcifFile({
 			if (preserved.length > 0) shape.meta.ocifExtensions = preserved
 			const extras = omitKeys(node, [...MODELED_NODE_KEYS])
 			if (Object.keys(extras).length > 0) shape.meta.ocifNodeExtras = extras
-			if (Array.isArray(node.scale)) shape.meta.ocifScale = node.scale
+			if (effective.scale !== undefined) shape.meta.ocifScale = effective.scale
 			if (typeof node.position?.[2] === 'number') shape.meta.ocifZ = node.position[2]
 			if (typeof effective.resource === 'string') {
 				if (!consumedResource) shape.meta.ocifResourceRef = effective.resource
@@ -912,38 +1069,63 @@ export function parseOcifFile({
 		}
 
 		// --- Parent-child (OCIF `parent`) ---------------------------------------
-		// Positions are local to the parent. Parents tldraw renders become the
-		// shape's parent; unrendered parents (transform-only nodes, the root)
-		// contribute their offset and are remembered for export.
-		for (const node of nodes) {
-			const shape = shapeByNodeId.get(node.id)
-			if (!shape || typeof node.parent !== 'string') continue
-			const seen = new Set([node.id])
-			let parentId: string | undefined = node.parent
-			let offsetX = 0
-			let offsetY = 0
-			let viaUnrendered = false
-			while (parentId && !seen.has(parentId) && !shapeByNodeId.has(parentId)) {
-				seen.add(parentId)
-				const parentNode = nodeById.get(parentId)
-				if (!parentNode) {
-					parentId = undefined
+		// Positions, rotations and scales are local to the parent's coordinate
+		// system. A parent tldraw renders becomes the shape's parent, and tldraw
+		// applies its translation and rotation — but not its scale. Parents
+		// tldraw doesn't render (transform-only nodes, the root) contribute
+		// their whole transform. Whatever tldraw doesn't apply is applied here
+		// and recorded, so export can restore the local values.
+		type ParentInfo = { t: Transform2D; anchor: any | undefined; hidden: string | undefined }
+		const parentInfoById = new Map<string, ParentInfo>()
+		const resolving = new Set<string>()
+		const parentInfoOf = (nodeId: string): ParentInfo => {
+			const cached = parentInfoById.get(nodeId)
+			if (cached) return cached
+			if (resolving.has(nodeId)) return { t: IDENTITY, anchor: undefined, hidden: undefined }
+			resolving.add(nodeId)
+			let t = IDENTITY
+			let anchor: any
+			let hidden: string | undefined
+			const seen = new Set([nodeId])
+			let parentId = effectiveOf(nodeId)?.parent
+			while (typeof parentId === 'string' && !seen.has(parentId)) {
+				const parent = effectiveOf(parentId)
+				if (!parent) break
+				const rendered = shapeByNodeId.get(parentId)
+				if (rendered) {
+					anchor = rendered
+					const [sx, sy] = coordinateScaleOf(parentId)
+					t = composeTransform({ ...IDENTITY, sx, sy }, t)
 					break
 				}
-				viaUnrendered = true
-				if (parentId !== rootId) {
-					offsetX += num(parentNode.position?.[0], 0)
-					offsetY += num(parentNode.position?.[1], 0)
-				}
-				parentId = parentNode.parent
+				seen.add(parentId)
+				hidden ??= parentId
+				// The root has no transform (spec: Root Node).
+				if (parentId !== rootId) t = composeTransform(nodeTransform(parent), t)
+				parentId = parent.parent
 			}
-			const parentShape = parentId && !seen.has(parentId) ? shapeByNodeId.get(parentId) : undefined
-			if (parentShape && parentShape !== shape) shape.parentId = parentShape.id
-			shape.x += offsetX
-			shape.y += offsetY
-			if (viaUnrendered && nodeById.has(node.parent)) {
-				shape.meta = { ...shape.meta, ocifParent: node.parent, ocifParentOffset: [offsetX, offsetY] }
-			}
+			resolving.delete(nodeId)
+			const info = { t, anchor, hidden }
+			parentInfoById.set(nodeId, info)
+			return info
+		}
+		/** Scale of a rendered node's local coordinate system, in tldraw page units. */
+		const coordinateScaleOf = (nodeId: string): [number, number] => {
+			const [sx, sy] = nodeScale(effectiveOf(nodeId)?.scale)
+			const { t } = parentInfoOf(nodeId)
+			return [sx * t.sx, sy * t.sy]
+		}
+		for (const node of nodes) {
+			const shape = shapeByNodeId.get(node.id)
+			if (!shape) continue
+			const { t, anchor, hidden } = parentInfoOf(node.id)
+			const anchorId = anchor && anchor !== shape ? anchor.id : null
+			if (anchorId) shape.parentId = anchorId
+			if (isIdentity(t) && !hidden) continue
+			;[shape.x, shape.y] = applyTransform(t, shape.x, shape.y)
+			shape.rotation += t.rotation
+			scaleShape(shape, t.sx, t.sy)
+			shape.meta = { ...shape.meta, ocifParentTransform: { anchor: anchorId, parent: hidden ?? null, t } }
 		}
 
 		// --- Groups ---------------------------------------------------------------
@@ -1024,22 +1206,21 @@ export function parseOcifFile({
 		passthrough.nodes.push(...pendingGroups)
 
 		// --- Edges and hyperedges ------------------------------------------------
-		const pagePositionOf = (shape: any): { x: number; y: number } => {
-			let x = shape.x
-			let y = shape.y
-			const seen = new Set([shape.id])
-			for (let p = shapeByTlId.get(shape.parentId); p && !seen.has(p.id); p = shapeByTlId.get(p.parentId)) {
-				seen.add(p.id)
-				x += p.x
-				y += p.y
+		// Page position of a point in a shape's local space (tldraw parents
+		// translate and rotate their children).
+		const toPage = (shape: any, px: number, py: number): { x: number; y: number } => {
+			let [x, y] = [px, py]
+			const seen = new Set<string>()
+			for (let s = shape; s && !seen.has(s.id); s = shapeByTlId.get(s.parentId)) {
+				seen.add(s.id)
+				;[x, y] = applyTransform({ x: s.x, y: s.y, rotation: s.rotation || 0, sx: 1, sy: 1 }, x, y)
 			}
 			return { x, y }
 		}
 		const centerOf = (nodeId: string): { x: number; y: number } | null => {
 			const shape = shapeByNodeId.get(nodeId)
 			if (!shape) return null
-			const { x, y } = pagePositionOf(shape)
-			return { x: x + num(shape.props?.w, 100) / 2, y: y + num(shape.props?.h, 100) / 2 }
+			return toPage(shape, num(shape.props?.w, 100) / 2, num(shape.props?.h, 100) / 2)
 		}
 
 		const pushArrowBinding = (id: string, fromId: string, toId: string, terminal: 'start' | 'end') => {
@@ -1185,11 +1366,21 @@ export function parseOcifFile({
 					continue
 				}
 				const [own, ...rest] = edges
+				const unbound: Record<string, string> = {}
 				for (const terminal of ['start', 'end'] as const) {
-					const target = typeof own[terminal] === 'string' ? shapeByNodeId.get(own[terminal]) : undefined
+					const targetId = own[terminal]
+					if (typeof targetId !== 'string') continue
+					const target = shapeByNodeId.get(targetId)
 					if (target && target !== shape) {
 						pushArrowBinding(`binding:edge-${node.id}-${terminal}`, shape.id, target.id, terminal)
+					} else {
+						// The end is a node tldraw doesn't draw (e.g. a port): keep
+						// the reference for export.
+						unbound[terminal] = targetId
 					}
+				}
+				if (Object.keys(unbound).length > 0) {
+					shape.meta = { ...shape.meta, ocifEdgeUnbound: unbound }
 				}
 				rest.forEach((edge, i) => {
 					synthesizeArrow(`edge-${node.id}-${i + 1}`, edge.start, edge.end, {
@@ -1821,6 +2012,8 @@ function convertOcifResourceToTldrawAsset(
 		delete ocifResource.representations![sourceIndex].location
 		meta = { ocifResource, ocifSourceIndex: sourceIndex }
 	}
+	// Keep an ID that already had tldraw's prefix (older exports) unchanged.
+	if (resource.id.startsWith('asset:')) meta.ocifId = resource.id
 
 	if (mimeType.startsWith('image/')) {
 		return {
@@ -1942,8 +2135,10 @@ function convertOcifNodeToTldrawShape(
 	const assetType = node.resource !== undefined ? ctx.assetType.get(node.resource) : undefined
 	const altText = (node.resource !== undefined && ctx.altText.get(node.resource)) || ''
 
-	const scaleValue = Array.isArray(node.scale) ? node.scale[0] : node.scale
-	const scale = typeof scaleValue === 'number' && scaleValue > 0 ? scaleValue : 1
+	// Shapes are built at scale 1 from the node's local size, then scaled by
+	// the node's own `scale` (its local coordinate system, per the spec).
+	const scale = 1
+	const [ownSx, ownSy] = nodeScale(node.scale)
 
 	const baseShape = {
 		id: toShapeId(node.id),
@@ -1957,7 +2152,11 @@ function convertOcifNodeToTldrawShape(
 		opacity: 1,
 		meta: {} as Record<string, any>,
 	}
-	const result = (shape: any) => ({ shape: { ...baseShape, ...shape }, consumed, consumedResource })
+	const result = (shape: any) => {
+		const built = { ...baseShape, ...shape }
+		scaleShape(built, ownSx, ownSy)
+		return { shape: built, consumed, consumedResource }
+	}
 	const useText = () => {
 		consumedResource = true
 		if (textStyleExt) consumed.add(textStyleExt)
