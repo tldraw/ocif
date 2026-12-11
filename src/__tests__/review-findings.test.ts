@@ -581,3 +581,83 @@ describe('Versions and assets', () => {
 		})
 	})
 })
+
+describe('PR #4 review follow-ups', () => {
+	const edgeUnder = (parent: OcifNode) => ({
+		ocif: V,
+		nodes: [
+			parent,
+			rect('a', 0, { position: [0, 0], parent: 'P' }),
+			rect('b', 0, { position: [100, 100], parent: 'P' }),
+			{ id: 'e', parent: 'P', data: [{ type: '@ocif/edge', start: 'a', end: 'b' }] },
+		],
+	})
+	const pagePosition = (records: any[], id: string) => {
+		const s = shape(records, id)
+		return [s.x, s.y]
+	}
+
+	it("writes an edge arrow back in its parent's coordinates", async () => {
+		const source = edgeUnder({ id: 'P', position: [100, 200] })
+		const records = importRecords(source)
+		const out = await exportRecords(records)
+		expect(node(out, 'e')).toMatchObject({ parent: 'P', position: [25, 25] })
+		// Re-importing puts the arrow where it was.
+		expect(pagePosition(importRecords(out), 'e')).toEqual(pagePosition(records, 'e'))
+	})
+
+	it("uses the current position of a parent tldraw draws, and the parent's rotation", async () => {
+		const source = edgeUnder(rect('P', 0, { position: [100, 200], rotation: 90, size: [300, 300] }))
+		const records = importRecords(source)
+		const before = node(await exportRecords(records), 'e').position!
+		shape(records, 'P').x += 50 // the user moves the parent, and the arrow follows its ends
+		shape(records, 'e').x += 50
+		const after = node(await exportRecords(records), 'e')
+		expect(after.parent).toBe('P')
+		expect(after.position![0]).toBeCloseTo(before[0])
+		expect(after.position![1]).toBeCloseTo(before[1])
+		expect(after.rotation).toBeCloseTo(-90)
+	})
+
+	it('keeps the relations of a node tldraw rejects', async () => {
+		const bad = rect('x', 0, { data: [{ type: '@ocif/rect', geoType: 'bogus' }] })
+		const out = await roundTrip({
+			ocif: V,
+			nodes: [
+				bad,
+				rect('kid', 0, { position: [5, 5], parent: 'x' }),
+				rect('y', 200),
+				{
+					id: 'arr',
+					position: [50, 25],
+					data: [
+						{ type: '@ocif/arrow', start: [0, 0], end: [150, 0] },
+						{ type: '@ocif/edge', start: 'x', end: 'y' },
+					],
+				},
+			],
+		})
+		expect(node(out, 'x')).toEqual(bad)
+		expect(node(out, 'kid')).toMatchObject({ parent: 'x', position: [5, 5] })
+		expect(ext(node(out, 'arr'), '@ocif/edge')).toEqual({ type: '@ocif/edge', start: 'x', end: 'y' })
+	})
+
+	it('closes and fills a path closed with Z', () => {
+		const s = shape(
+			importRecords({
+				ocif: V,
+				nodes: [
+					{
+						id: 'p',
+						position: [0, 0],
+						size: [100, 100],
+						data: [{ type: '@ocif/path', path: 'M0,0 L100,0 L100,100 Z', fillColor: '#FF0000' }],
+					},
+				],
+			}),
+			'p'
+		)
+		expect(s.props.isClosed).toBe(true)
+		expect(s.props.fill).toBe('solid')
+	})
+})

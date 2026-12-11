@@ -695,6 +695,7 @@ export async function serializeTldrawRecordsToOcif(
 	}
 
 	const passthroughNodeIds = new Set(passthroughNodes.map((n) => n.id))
+	const entryByOcifId = new Map(exportedShapes.map((e) => [ocifId(e.shape.id), e]))
 	const nodes: OcifNode[] = []
 
 	for (const entry of exportedShapes) {
@@ -709,11 +710,28 @@ export async function serializeTldrawRecordsToOcif(
 		const recorded = isObject(meta.ocifParentTransform) ? meta.ocifParentTransform : null
 		const stillApplies =
 			!!recorded && (recorded.anchor ?? null) === entry.anchorId && isObject(recorded.t)
-		const parentTransform: Transform2D = stillApplies ? (recorded!.t as Transform2D) : IDENTITY
+		let parentTransform: Transform2D = stillApplies ? (recorded!.t as Transform2D) : IDENTITY
 		const hiddenParent: string | undefined =
 			stillApplies && typeof recorded!.parent === 'string' && passthroughNodeIds.has(recorded!.parent)
 				? recorded!.parent
 				: undefined
+		// Groups and edge arrows are drawn in page coordinates, outside their
+		// OCIF parent: write them back in the parent's coordinates. A parent
+		// tldraw draws may have moved since import, so use where it is now.
+		let frameParent: string | undefined
+		const frame = isObject(meta.ocifParentFrame) ? meta.ocifParentFrame : null
+		if (!stillApplies && !entry.anchorId && frame && typeof frame.parent === 'string' && isObject(frame.t)) {
+			const t = frame.t as Transform2D
+			const live = frame.rendered ? entryByOcifId.get(frame.parent) : undefined
+			if (frame.rendered && !live) {
+				// The parent was deleted: the reference would dangle.
+			} else {
+				frameParent = frame.parent
+				parentTransform = live
+					? { x: live.pageX, y: live.pageY, rotation: live.pageRotation, sx: t.sx, sy: t.sy }
+					: t
+			}
+		}
 
 		if (shape.type === 'group') {
 			const members = (childrenByParent.get(shape.id) ?? [])
@@ -835,7 +853,7 @@ export async function serializeTldrawRecordsToOcif(
 		if (entry.anchorId) node.parent = ocifId(entry.anchorId)
 		if (hiddenParent) node.parent = hiddenParent
 		// Groups and edges tldraw doesn't nest keep the parent they had.
-		if (!node.parent && typeof meta.ocifParent === 'string') node.parent = meta.ocifParent
+		if (frameParent) node.parent = frameParent
 		if (typeof meta.ocifZ === 'number') {
 			node.position = [node.position![0], node.position![1], meta.ocifZ]
 		}
@@ -1021,6 +1039,18 @@ export function parseOcifFile({
 
 	try {
 		const records: TLRecord[] = []
+		// A record tldraw would reject fails the whole store, so each one is
+		// checked as it's made: a node or resource tldraw can't hold is kept as
+		// data instead, before anything (edges, children) refers to it.
+		const validators = schema.types as Record<string, { validate: (r: unknown) => unknown }>
+		const isValid = (record: any) => {
+			try {
+				validators[record.typeName]?.validate(record)
+				return true
+			} catch {
+				return false
+			}
+		}
 		const passthrough: OcifPassthrough = {
 			nodes: [],
 			resources: [],
@@ -1075,7 +1105,7 @@ export function parseOcifFile({
 				continue
 			}
 			const assetResult = convertOcifResourceToTldrawAsset(resource)
-			if (assetResult) {
+			if (assetResult && isValid(assetResult.asset)) {
 				const asset: any = assetResult.asset
 				// `pic` and `asset:pic` map to the same tldraw ID: give the later
 				// one a free ID and record its OCIF ID.
@@ -1188,6 +1218,11 @@ export function parseOcifFile({
 				else if (ctx.text.has(effective.resource)) shape.meta.ocifTextResource = effective.resource
 			}
 			shape.meta = jsonClone(shape.meta)
+			if (!isValid(shape)) {
+				passthrough.nodes.push(node)
+				pendingRelations.push({ node, shape: null })
+				continue
+			}
 
 			addShape(node.id, shape)
 			pendingRelations.push({ node, shape })
@@ -1235,6 +1270,23 @@ export function parseOcifFile({
 			return info
 		}
 		/** Scale of a rendered node's local coordinate system, in tldraw page units. */
+		/**
+		 * The page transform of a node's local coordinate system: its own
+		 * transform and its ancestors' (the root has none). For shapes drawn
+		 * in page coordinates whose OCIF parent tldraw doesn't nest them in.
+		 */
+		const parentFrame = (parentId: string) => {
+			let t = IDENTITY
+			const seen = new Set<string>()
+			for (let id: unknown = parentId; typeof id === 'string' && !seen.has(id); ) {
+				seen.add(id)
+				const n = effectiveOf(id)
+				if (!n) break
+				if (id !== rootId) t = composeTransform(nodeTransform(n), t)
+				id = n.parent
+			}
+			return { parent: parentId, t, rendered: shapeByNodeId.has(parentId) }
+		}
 		const coordinateScaleOf = (nodeId: string): [number, number] => {
 			const [sx, sy] = nodeScale(effectiveOf(nodeId)?.scale)
 			const { t } = parentInfoOf(nodeId)
@@ -1303,7 +1355,7 @@ export function parseOcifFile({
 				const groupRotation = num(effectiveOf(groupNode.id)?.rotation, 0)
 				if (groupRotation !== 0) meta.ocifGroupRotation = groupRotation
 				const groupParent = effectiveOf(groupNode.id)?.parent
-				if (typeof groupParent === 'string') meta.ocifParent = groupParent
+				if (typeof groupParent === 'string') meta.ocifParentFrame = parentFrame(groupParent)
 
 				const groupShape = {
 					id: toShapeId(groupNode.id),
@@ -1461,7 +1513,7 @@ export function parseOcifFile({
 				const meta: Record<string, any> = { ocifEdge: omitKeys(edge, ['type', 'start', 'end']) }
 				if (others.length > 0) meta.ocifExtensions = others
 				const edgeParent = effectiveOf(node.id)?.parent
-				if (typeof edgeParent === 'string') meta.ocifParent = edgeParent
+				if (typeof edgeParent === 'string') meta.ocifParentFrame = parentFrame(edgeParent)
 				const extras = omitKeys(node, [...MODELED_NODE_KEYS])
 				if (Object.keys(extras).length > 0) meta.ocifNodeExtras = extras
 				if (synthesizeArrow(node.id, edge.start, edge.end, { directed: edge.directed !== false, meta })) {
@@ -1565,30 +1617,8 @@ export function parseOcifFile({
 			})
 		}
 
-		// A record tldraw would reject fails the whole store, so check each one:
-		// a node or resource tldraw can't hold is kept as data instead.
-		const validators = schema.types as Record<string, { validate: (r: unknown) => unknown }>
-		const isValid = (record: any) => {
-			try {
-				validators[record.typeName]?.validate(record)
-				return true
-			} catch {
-				return false
-			}
-		}
-		for (const record of [...records] as any[]) {
-			if (record.typeName === 'asset' && !isValid(record)) {
-				records.splice(records.indexOf(record), 1)
-				for (const [resourceId, assetId] of ctx.assetIds) {
-					if (assetId !== record.id) continue
-					ctx.assetIds.delete(resourceId)
-					passthrough.resources.push(resourceById.get(resourceId)!)
-				}
-				for (const shape of records as any[]) {
-					if (shape.typeName === 'shape' && shape.props?.assetId === record.id) shape.props.assetId = null
-				}
-			}
-		}
+		// Last resort: a shape that became invalid after it was checked (while
+		// placing it) would fail the whole store, so keep its node as data.
 		for (const record of [...records] as any[]) {
 			if (record.typeName !== 'shape' || isValid(record)) continue
 			records.splice(records.indexOf(record), 1)
@@ -2616,24 +2646,28 @@ function convertOcifNodeToTldrawShape(
 			})
 		}
 
-		case '@ocif/path':
+		case '@ocif/path': {
 			consumed.add(primary)
+			// A path is closed by its own `Z` commands; `closed` is an older,
+			// non-standard flag.
+			const closed = primary.closed === true || /z/i.test(String(primary.path ?? ''))
 			return result({
 				type: 'draw',
 				props: {
 					segments: convertSvgPathToDrawSegments(primary.path || ''),
 					color: convertHexToTldrawColor(shapeColor(primary)),
-					fill: primary.closed ? convertHexToTldrawFill(primary.fillColor) : 'none',
+					fill: closed ? convertHexToTldrawFill(primary.fillColor) : 'none',
 					dash: 'draw',
 					size: convertPixelsToTldrawSize(primary.strokeWidth ?? DEFAULT_STROKE_WIDTH),
 					isComplete: true,
-					isClosed: primary.closed || false,
+					isClosed: closed,
 					isPen: false,
 					scale,
 					scaleX: 1,
 					scaleY: 1,
 				},
 			})
+		}
 
 		case '@ocif/arrow': {
 			const start = Array.isArray(primary.start) ? primary.start : [0, 0]
@@ -3134,7 +3168,9 @@ function parseSvgPathToSubpaths(svgPath: string): Array<Array<{ x: number; y: nu
 				break
 			}
 			case 'Z': {
-				// Closing is the shape's `isClosed`; only the pen position moves.
+				// The closing segment back to the subpath's start.
+				const last = current[current.length - 1]
+				if (last && (last.x !== startX || last.y !== startY)) push(startX, startY)
 				;[cx, cy] = [startX, startY]
 				break
 			}
